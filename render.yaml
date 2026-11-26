@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: trackly-browser-worker
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: RENDER_WORKER_API
+        sync: false
+      - key: CF_B2_WORKER_URL
+        sync: false
+      - key: CF_B2_API_TOKEN
+        sync: false

@@ -58,10 +58,10 @@ async () => {
         img.src = ds;
       }
     });
-    const h = Math.min(document.body.scrollHeight || 1600, 3200);
-    for (let y = 0; y <= h; y += 800) {
+    const h = Math.min(document.body.scrollHeight || 2000, 12000);
+    for (let y = 0; y <= h; y += 1200) {
       window.scrollTo(0, y);
-      await new Promise(r => setTimeout(r, 80));
+      await new Promise(r => setTimeout(r, 60));
     }
     window.scrollTo(0, 0);
     await new Promise(r => setTimeout(r, 250));
@@ -137,7 +137,7 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
     wait_ms = max(400, min(6000, int(payload.get("wait_ms") or 1500)))
     disable_js = bool(payload.get("disable_js", False))
     block_ads = bool(payload.get("block_ads", True))
-    quality = max(40, min(90, int(payload.get("quality") or 74)))
+    quality = max(40, min(90, int(payload.get("quality") or 70)))
     return_base64 = bool(payload.get("return_base64", False))
     cf_url = str(payload.get("cf_b2_worker_url") or CF_B2_WORKER_URL).strip()
     cf_tok = str(payload.get("cf_b2_api_token") or CF_B2_API_TOKEN).strip()

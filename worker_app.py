@@ -58,13 +58,13 @@ async () => {
         img.src = ds;
       }
     });
-    const h = Math.min(document.body.scrollHeight || 2000, 7000);
-    for (let y = 0; y <= h; y += 600) {
+    const h = Math.min(document.body.scrollHeight || 1600, 3200);
+    for (let y = 0; y <= h; y += 800) {
       window.scrollTo(0, y);
-      await new Promise(r => setTimeout(r, 120));
+      await new Promise(r => setTimeout(r, 80));
     }
     window.scrollTo(0, 0);
-    await new Promise(r => setTimeout(r, 450));
+    await new Promise(r => setTimeout(r, 250));
   } catch (e) {}
 }
 """
@@ -129,12 +129,15 @@ async def stats(authorization: Optional[str] = Header(default=None)):
 async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header(default=None)):
     _check_auth(authorization)
     url = _validate_url(str(payload.get("url") or ""))
-    mobile = bool(payload.get("mobile", True))
+    viewport_mode = str(payload.get("viewport") or ("mobile" if payload.get("mobile", True) else "desktop")).strip().lower()
+    if viewport_mode not in ("mobile", "tablet", "desktop"):
+        viewport_mode = "mobile"
+    mobile = viewport_mode == "mobile"
     full_page = bool(payload.get("full_page", True))
-    wait_ms = max(500, min(12000, int(payload.get("wait_ms") or 2500)))
+    wait_ms = max(400, min(6000, int(payload.get("wait_ms") or 1500)))
     disable_js = bool(payload.get("disable_js", False))
     block_ads = bool(payload.get("block_ads", True))
-    quality = max(40, min(92, int(payload.get("quality") or 78)))
+    quality = max(40, min(90, int(payload.get("quality") or 74)))
     return_base64 = bool(payload.get("return_base64", False))
     cf_url = str(payload.get("cf_b2_worker_url") or CF_B2_WORKER_URL).strip()
     cf_tok = str(payload.get("cf_b2_api_token") or CF_B2_API_TOKEN).strip()
@@ -146,7 +149,7 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
             async with async_playwright() as p:
                 browser = await p.chromium.launch(headless=True, args=LOW_MEM_CHROMIUM_ARGS)
                 try:
-                    vw, vh = (390, 844) if mobile else (1280, 800)
+                    vw, vh = (390, 844) if viewport_mode == "mobile" else ((768, 1024) if viewport_mode == "tablet" else (1280, 800))
                     context = await browser.new_context(
                         viewport={"width": vw, "height": vh},
                         is_mobile=mobile,
@@ -178,7 +181,7 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
                             else route.continue_(),
                         )
 
-                    resp = await page.goto(url, wait_until="domcontentloaded", timeout=35000)
+                    resp = await page.goto(url, wait_until="domcontentloaded", timeout=22000)
                     await page.wait_for_timeout(wait_ms)
                     if not disable_js:
                         await page.evaluate(EAGER_IMG_JS)

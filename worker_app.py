@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, HTMLResponse, PlainTextResponse
 from playwright.async_api import async_playwright
 
@@ -109,7 +109,7 @@ class _RenderLoggerProxy:
 
 logger = _RenderLoggerProxy()
 
-app = FastAPI(title="Trackly Render Browser Worker v12", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Trackly Render Browser Worker v1", docs_url=None, redoc_url=None, openapi_url=None)
 
 RENDER_WORKER_API = (os.getenv("RENDER_WORKER_API") or "").strip()
 CF_B2_WORKER_URL = (os.getenv("CF_B2_WORKER_URL") or "").strip().rstrip("/")
@@ -293,7 +293,12 @@ CLEAN_OVERLAYS_AND_QR_JS = r"""
 EAGER_IMG_JS = r"""
 async (maxScroll) => {
   try {
-    const cap = Number(maxScroll) || 10000;
+    const cap = Number(maxScroll) || 100000;
+    const rootEl = document.getElementById('react-root');
+    if (rootEl) {
+      rootEl.style.setProperty('overflow', 'visible', 'important');
+      rootEl.style.setProperty('height', 'auto', 'important');
+    }
     document.querySelectorAll('img').forEach(img => {
       img.loading = 'eager';
       const ds = img.getAttribute('data-src') || img.getAttribute('data-lazy-src') || img.getAttribute('data-original');
@@ -302,12 +307,13 @@ async (maxScroll) => {
       }
     });
     const h = Math.min(Math.max(document.body.scrollHeight || 1600, document.documentElement.scrollHeight || 1600), cap);
-    for (let y = 0; y <= h; y += 1800) {
+    const step = h > 15000 ? 2800 : 1600;
+    for (let y = 0; y <= h; y += step) {
       window.scrollTo(0, y);
-      await new Promise(r => setTimeout(r, 45));
+      await new Promise(r => setTimeout(r, 40));
     }
     window.scrollTo(0, 0);
-    await new Promise(r => setTimeout(r, 150));
+    await new Promise(r => setTimeout(r, 180));
   } catch (e) {}
 }
 """
@@ -500,7 +506,7 @@ async def _close_warm_browser():
 
 @app.on_event("startup")
 async def _on_startup():
-    logger.info("[BOOT] Trackly Render Worker v12 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
+    logger.info("[BOOT] Trackly Render Worker v1 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
 
 @app.on_event("shutdown")
 async def _on_shutdown():
@@ -623,7 +629,7 @@ async def stats(authorization: Optional[str] = Header(default=None)):
 
 
 @app.post("/api/capture")
-async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header(default=None)):
+async def capture(request: Request, payload: Dict[str, Any], authorization: Optional[str] = Header(default=None)):
     _check_auth(authorization)
     url = _validate_url(str(payload.get("url") or ""))
     viewport_mode = str(payload.get("viewport") or ("mobile" if payload.get("mobile", True) else "desktop")).strip().lower()
@@ -649,6 +655,9 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
 
     t0 = time.time()
     async with _BROWSER_LOCK:
+        if await request.is_disconnected():
+            logger.info("[QUEUE-SKIP] Client disconnected before capture started for %s", url)
+            raise HTTPException(status_code=499, detail="Client disconnected")
         context = None
         try:
             browser = await _get_warm_browser()
@@ -756,19 +765,20 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
                         _log(f"[CLEAN-1B] landed={page.url} clicked={c1b.get('clicked', [])[:4]} hidden={c1b.get('hidden', 0)}")
                 else:
                     await page.wait_for_timeout(300)
-                await page.evaluate(EAGER_IMG_JS, 3500 if is_spa else 11000)
+                await page.evaluate(EAGER_IMG_JS, 5500 if is_spa else 100000)
                 c2 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
                 scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
                 _log(f"[SCROLL+CLEAN-2] scroll_height={scroll_h}px hidden={c2.get('hidden', 0)}")
 
             title = (await page.title()) or ""
             text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
-            shot_kwargs: Dict[str, Any] = {"type": "jpeg", "quality": quality}
+            doc_h_raw = int(await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 900, document.documentElement ? document.documentElement.scrollHeight : 900)") or vh)
+            eff_quality = min(quality, 60) if doc_h_raw > 10000 else quality
+            shot_kwargs: Dict[str, Any] = {"type": "jpeg", "quality": eff_quality}
             if full_page:
-                max_cap = 4500 if is_spa else 14000
-                doc_h = await page.evaluate(f"() => Math.min({max_cap}, Math.max(document.body ? document.body.scrollHeight : 900, document.documentElement ? document.documentElement.scrollHeight : 900))")
                 shot_kwargs["full_page"] = True
-                shot_kwargs["clip"] = {"x": 0, "y": 0, "width": vw, "height": max(vh, int(doc_h or vh))}
+                if is_spa and doc_h_raw > 8000:
+                    shot_kwargs["clip"] = {"x": 0, "y": 0, "width": vw, "height": 8000}
             img_bytes = await page.screenshot(**shot_kwargs)
             # Anti-Splash-Screen Retry (e.g. 7.5KB Instagram "from Meta" splash screen)
             if is_spa and len(img_bytes) < 13000:
@@ -776,7 +786,7 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
                 await page.wait_for_timeout(3500)
                 if not disable_js:
                     await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
-                    await page.evaluate(EAGER_IMG_JS, 3500 if is_spa else 11000)
+                    await page.evaluate(EAGER_IMG_JS, 5500 if is_spa else 100000)
                 text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
                 img_bytes = await page.screenshot(**shot_kwargs)
             http_status = resp.status if resp else 200
@@ -787,7 +797,7 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
             await context.close()
             context = None
             gc.collect()
-            if is_spa or _get_container_ram_mb() >= _RAM_RECYCLE_MB:
+            if is_spa or doc_h_raw > 10000 or _get_container_ram_mb() >= _RAM_RECYCLE_MB:
                 _log(f"[RAM-GUARD] RAM {_get_container_ram_mb()}MB >= {_RAM_RECYCLE_MB}MB — recycling Chromium proactively to prevent 512MB OOM")
                 await _close_warm_browser()
                 gc.collect()

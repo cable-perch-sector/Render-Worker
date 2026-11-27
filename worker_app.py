@@ -109,7 +109,7 @@ class _RenderLoggerProxy:
 
 logger = _RenderLoggerProxy()
 
-app = FastAPI(title="Trackly Render Browser Worker v1", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Trackly Render Browser Worker v2", docs_url=None, redoc_url=None, openapi_url=None)
 
 RENDER_WORKER_API = (os.getenv("RENDER_WORKER_API") or "").strip()
 CF_B2_WORKER_URL = (os.getenv("CF_B2_WORKER_URL") or "").strip().rstrip("/")
@@ -127,6 +127,13 @@ _STATS: Dict[str, Any] = {
 
 # Warm persistent Playwright/Browser handle (recycled every 25 captures to keep RAM < 280MB)
 _PW_STATE: Dict[str, Any] = {"pw": None, "browser": None, "uses": 0}
+_HTTP_CLIENT: Optional[httpx.AsyncClient] = None
+
+def _get_http_client() -> httpx.AsyncClient:
+    global _HTTP_CLIENT
+    if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+        _HTTP_CLIENT = httpx.AsyncClient(timeout=22.0, limits=httpx.Limits(max_connections=10, max_keepalive_connections=5))
+    return _HTTP_CLIENT
 _MAX_USES_PER_BROWSER = 6
 _RAM_RECYCLE_MB = float(os.getenv("RAM_RECYCLE_MB") or "260")
 
@@ -310,10 +317,10 @@ async (maxScroll) => {
     const step = h > 15000 ? 2800 : 1600;
     for (let y = 0; y <= h; y += step) {
       window.scrollTo(0, y);
-      await new Promise(r => setTimeout(r, 40));
+      await new Promise(r => setTimeout(r, 25));
     }
     window.scrollTo(0, 0);
-    await new Promise(r => setTimeout(r, 180));
+    await new Promise(r => setTimeout(r, 100));
   } catch (e) {}
 }
 """
@@ -463,6 +470,8 @@ def _build_playwright_cookies(url: str, cookie_objects: Any, cookie_str: str) ->
                 if host.endswith("x.com"):
                     _add_one(k.strip(), v.strip(), ".twitter.com", "/", True, False, "Lax")
 
+    if host.endswith("instagram.com"):
+        _add_one("ig_nrcb", "1", ".instagram.com", "/", True, False, "Lax")
     return out[:150]
 
 
@@ -506,7 +515,7 @@ async def _close_warm_browser():
 
 @app.on_event("startup")
 async def _on_startup():
-    logger.info("[BOOT] Trackly Render Worker v1 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
+    logger.info("[BOOT] Trackly Render Worker v2 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
 
 @app.on_event("shutdown")
 async def _on_shutdown():
@@ -531,7 +540,8 @@ async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_accoun
         "Content-Type": "image/jpeg",
     }
     try:
-        async with httpx.AsyncClient(timeout=22.0) as client:
+        client = _get_http_client()
+        if True:
             resp = await client.post(f"{base}/api/v1/files/upload", headers=headers, content=img_bytes)
             if resp.status_code in (404, 405):
                 resp = await client.post(f"{base}/api/upload", headers=headers, content=img_bytes)
@@ -751,24 +761,48 @@ async def capture(request: Request, payload: Dict[str, Any], authorization: Opti
                         pass
             _log(f"[HYDRATE] waited={elapsed_wait}ms text_len={ready_len} splash={splash_visible} ram={_get_container_ram_mb()}MB")
 
+            is_instagram = "instagram.com" in (page.url or url).lower()
             if not disable_js:
-                c1 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
-                _log(f"[CLEAN-1] clicked={c1.get('clicked', [])[:6]} hidden={c1.get('hidden', 0)} onetap={c1.get('onetap', False)}")
-                # Instagram /accounts/onetap/ ("Save your login info?") handling: wait for redirect or re-navigate to target profile
-                if c1.get("onetap") or "/accounts/onetap" in (page.url or "").lower():
-                    await page.wait_for_timeout(1600)
-                    if "/accounts/onetap" in (page.url or "").lower() or "save your login info" in ((await page.evaluate("() => (document.body && document.body.innerText) || ''")) or "").lower():
-                        _log(f"[IG-ONETAP] Re-navigating directly to target {url}")
-                        resp = await page.goto(url, wait_until="domcontentloaded", timeout=22000)
-                        await page.wait_for_timeout(2000)
-                        c1b = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
-                        _log(f"[CLEAN-1B] landed={page.url} clicked={c1b.get('clicked', [])[:4]} hidden={c1b.get('hidden', 0)}")
+                if is_instagram:
+                    # SAFE ZERO-CRASH INSTAGRAM HANDLER: Native Playwright clicks ONLY (never hide React root nodes -> zero white screen!)
+                    ig_dismissed = []
+                    for _attempt in range(2):
+                        for _sel in (
+                            'button:has-text("Not now")',
+                            '[role="button"]:has-text("Not now")',
+                            'button:has-text("Not Now")',
+                            '[role="button"]:has-text("Not Now")',
+                            'button[aria-label="Close"]',
+                            '[role="button"][aria-label="Close"]',
+                            'svg[aria-label="Close"]',
+                        ):
+                            try:
+                                loc = page.locator(_sel).first
+                                if await loc.is_visible(timeout=450):
+                                    await loc.click(timeout=1200)
+                                    ig_dismissed.append(_sel)
+                                    await page.wait_for_timeout(700)
+                                    break
+                            except Exception:
+                                pass
+                        if "/accounts/onetap" in (page.url or "").lower():
+                            _log(f"[IG-ONETAP] Navigating back to target {url}")
+                            resp = await page.goto(url, wait_until="domcontentloaded", timeout=22000)
+                            await page.wait_for_timeout(2200)
+                        else:
+                            break
+                    _log(f"[IG-SAFE-CLEAN] native_clicked={ig_dismissed} landed={page.url}")
+                    await page.evaluate(EAGER_IMG_JS, 5500)
+                    scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
+                    _log(f"[IG-SCROLL] scroll_height={scroll_h}px")
                 else:
-                    await page.wait_for_timeout(300)
-                await page.evaluate(EAGER_IMG_JS, 5500 if is_spa else 100000)
-                c2 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
-                scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
-                _log(f"[SCROLL+CLEAN-2] scroll_height={scroll_h}px hidden={c2.get('hidden', 0)}")
+                    c1 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
+                    _log(f"[CLEAN-1] clicked={c1.get('clicked', [])[:6]} hidden={c1.get('hidden', 0)} onetap={c1.get('onetap', False)}")
+                    await page.wait_for_timeout(220)
+                    await page.evaluate(EAGER_IMG_JS, 5500 if is_spa else 100000)
+                    c2 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
+                    scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
+                    _log(f"[SCROLL+CLEAN-2] scroll_height={scroll_h}px hidden={c2.get('hidden', 0)}")
 
             title = (await page.title()) or ""
             text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
@@ -785,7 +819,8 @@ async def capture(request: Request, payload: Dict[str, Any], authorization: Opti
                 _log(f"[SPLASH-RETRY] Tiny shot ({len(img_bytes)}B) on SPA — waiting 3.5s for hydration...")
                 await page.wait_for_timeout(3500)
                 if not disable_js:
-                    await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
+                    if not is_instagram:
+                        await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
                     await page.evaluate(EAGER_IMG_JS, 5500 if is_spa else 100000)
                 text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
                 img_bytes = await page.screenshot(**shot_kwargs)

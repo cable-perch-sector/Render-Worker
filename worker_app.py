@@ -15,10 +15,13 @@ Trackly Render Free Tier Headless Browser Worker v6 — Turbo Warm-Browser Editi
 import asyncio
 import base64
 import hashlib
+import logging
+import sys
+import traceback
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 
@@ -27,7 +30,34 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 from playwright.async_api import async_playwright
 
-app = FastAPI(title="Trackly Render Browser Worker v6", docs_url=None, redoc_url=None, openapi_url=None)
+
+IST_OFFSET = timezone(timedelta(hours=5, minutes=30))
+
+def _emit_render_log(level: str, msg: str) -> str:
+    """Writes immediately to unbuffered stdout so EVERY line shows live in Render's official Logs tab."""
+    ts = datetime.now(IST_OFFSET).strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] [{level}] [RENDER-WORKER] {msg}"
+    try:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+    except Exception:
+        print(line, flush=True)
+    return line
+
+class _RenderLoggerProxy:
+    def info(self, msg, *args):
+        text = (msg % args) if args else str(msg)
+        _emit_render_log("INFO", text)
+    def warning(self, msg, *args):
+        text = (msg % args) if args else str(msg)
+        _emit_render_log("WARN", text)
+    def error(self, msg, *args):
+        text = (msg % args) if args else str(msg)
+        _emit_render_log("ERROR", text)
+
+logger = _RenderLoggerProxy()
+
+app = FastAPI(title="Trackly Render Browser Worker v9", docs_url=None, redoc_url=None, openapi_url=None)
 
 RENDER_WORKER_API = (os.getenv("RENDER_WORKER_API") or "").strip()
 CF_B2_WORKER_URL = (os.getenv("CF_B2_WORKER_URL") or "").strip().rstrip("/")
@@ -67,6 +97,7 @@ LOW_MEM_CHROMIUM_ARGS = [
 
 STEALTH_INIT_JS = """
 (() => {
+  const report = { clicked: [], hidden: 0, onetap: false };
   try {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
     Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
@@ -78,6 +109,7 @@ STEALTH_INIT_JS = """
 
 CLEAN_OVERLAYS_AND_QR_JS = """
 () => {
+  const report = { clicked: [], hidden: 0, onetap: false };
   try {
     // 1. Click dismiss / "Not now" / "Continue in browser" / "No thanks" buttons on IG, FB, X, Reddit, YouTube, Dailymotion, TikTok, etc.
     const dismissTexts = new Set([
@@ -94,7 +126,7 @@ CLEAN_OVERLAYS_AND_QR_JS = """
         const isNotNow = (txt === 'not now' || txt === 'maybe later' || txt === 'no thanks' || txt === 'continue in browser' || txt === 'reject all' || txt === 'allow all cookies');
         if (dismissTexts.has(txt) && (inDialog || isNotNow)) {
           const st = window.getComputedStyle(el);
-          if (st.display !== 'none' && st.visibility !== 'hidden') el.click();
+          if (st.display !== 'none' && st.visibility !== 'hidden') { el.click(); report.clicked.push((el.innerText || el.getAttribute('aria-label') || 'btn').trim().slice(0, 32)); }
         }
       } catch (e) {}
     });
@@ -109,7 +141,7 @@ CLEAN_OVERLAYS_AND_QR_JS = """
       document.querySelectorAll(sel).forEach(el => {
         try {
           const st = window.getComputedStyle(el);
-          if (st.display !== 'none' && st.visibility !== 'hidden') el.click();
+          if (st.display !== 'none' && st.visibility !== 'hidden') { el.click(); report.clicked.push((el.innerText || el.getAttribute('aria-label') || 'btn').trim().slice(0, 32)); }
         } catch (e) {}
       });
     });
@@ -127,7 +159,7 @@ CLEAN_OVERLAYS_AND_QR_JS = """
       ].join(' ');
       if (qrRe.test(attrs)) {
         const box = el.closest('[class*="modal" i],[class*="popup" i],[class*="overlay" i],[class*="qr" i],[id*="qr" i],[class*="telegram" i],[class*="banner" i]') || el;
-        box.style.setProperty('display', 'none', 'important');
+        box.style.setProperty('display', 'none', 'important'); report.hidden++;
         box.style.setProperty('visibility', 'hidden', 'important');
         box.style.setProperty('opacity', '0', 'important');
       }
@@ -147,20 +179,20 @@ CLEAN_OVERLAYS_AND_QR_JS = """
       const isModalRole = el.getAttribute('role') === 'dialog' || el.getAttribute('aria-modal') === 'true';
 
       if (isModalRole && overlayRe.test(txt)) {
-        el.style.setProperty('display', 'none', 'important');
+        el.style.setProperty('display', 'none', 'important'); report.hidden++;
         el.style.setProperty('pointer-events', 'none', 'important');
         return;
       }
       if ((pos === 'fixed' || pos === 'sticky' || pos === 'absolute') && (z >= 40 || isModalRole)) {
         if (overlayRe.test(idCls) || overlayRe.test(txt)) {
-          el.style.setProperty('display', 'none', 'important');
+          el.style.setProperty('display', 'none', 'important'); report.hidden++;
           el.style.setProperty('pointer-events', 'none', 'important');
           return;
         }
         const rect = el.getBoundingClientRect();
         if (pos === 'fixed' && z >= 999 && rect.width >= vw * 0.85 && rect.height >= vh * 0.65) {
           if (el.querySelector('img[src*="qr" i], canvas, a[href*="t.me"], [class*="qr" i], [class*="popup" i], [class*="modal" i]') || overlayRe.test(txt)) {
-            el.style.setProperty('display', 'none', 'important');
+            el.style.setProperty('display', 'none', 'important'); report.hidden++;
           }
         }
       }
@@ -174,12 +206,16 @@ CLEAN_OVERLAYS_AND_QR_JS = """
       document.body.style.setProperty('height', 'auto', 'important');
       document.body.classList.remove('modal-open', 'no-scroll', 'overflow-hidden');
     }
+    const btxt = ((document.body && document.body.innerText) || '').toLowerCase();
+    if (btxt.includes('save your login info') || location.pathname.includes('/accounts/onetap')) report.onetap = true;
   } catch (e) {}
+  return report;
 }
 """
 
 EAGER_IMG_JS = """
 async () => {
+  const report = { clicked: [], hidden: 0, onetap: false };
   try {
     document.querySelectorAll('img').forEach(img => {
       img.loading = 'eager';
@@ -207,7 +243,7 @@ def _strip_download_params(url: str) -> str:
         return u
     try:
         p = urlparse(u)
-        qs = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True) if k.lower() not in ("dl", "download")]
+        qs = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True) if k.lower() not in ("dl", "download", "attachment", "force_download")]
         return urlunparse((p.scheme, p.netloc, p.path, p.params, urlencode(qs), p.fragment))
     except Exception:
         return re.sub(r"([?&])(dl|download)=[^&]*(&|$)", lambda m: m.group(1) if m.group(3) else "", u).rstrip("?&")
@@ -218,6 +254,7 @@ def _check_auth(auth_header: Optional[str]):
         return
     token = (auth_header or "").replace("Bearer ", "").replace("bearer ", "").strip()
     if token != RENDER_WORKER_API:
+        logger.warning("[AUTH-FAIL] Rejected unauthorized request (bad RENDER_WORKER_API token)")
         raise HTTPException(status_code=401, detail="Invalid RENDER_WORKER_API token")
 
 
@@ -323,10 +360,13 @@ async def _get_warm_browser():
     br = _PW_STATE.get("browser")
     if br is not None:
         if _PW_STATE.get("uses", 0) >= _MAX_USES_PER_BROWSER or not br.is_connected():
+            logger.info("[BROWSER] Recycling warm Chromium (uses=%s/%s connected=%s)", _PW_STATE.get("uses", 0), _MAX_USES_PER_BROWSER, br.is_connected())
             await _close_warm_browser()
         else:
             _PW_STATE["uses"] = _PW_STATE.get("uses", 0) + 1
+            logger.info("[BROWSER] Reusing warm Chromium (use #%s/%s)", _PW_STATE["uses"], _MAX_USES_PER_BROWSER)
             return br
+    logger.info("[BROWSER] Launching fresh Chromium instance...")
     pw = await async_playwright().start()
     br = await pw.chromium.launch(headless=True, args=LOW_MEM_CHROMIUM_ARGS)
     _PW_STATE["pw"] = pw
@@ -353,8 +393,13 @@ async def _close_warm_browser():
         pass
 
 
+@app.on_event("startup")
+async def _on_startup():
+    logger.info("[BOOT] Trackly Render Worker v9 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
+
 @app.on_event("shutdown")
 async def _on_shutdown():
+    logger.info("[SHUTDOWN] Closing warm Chromium browser cleanly...")
     await _close_warm_browser()
 
 
@@ -385,6 +430,7 @@ async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str) -> str:
 
 @app.get("/health")
 async def health():
+    logger.info("[HEALTH] OK | captures_ok=%s captures_err=%s active_min=%.2f warm=%s", _STATS["captures_ok"], _STATS["captures_err"], _STATS["total_active_ms"] / 60000.0, bool(_PW_STATE.get("browser") and _PW_STATE["browser"].is_connected()))
     return JSONResponse({"ok": True})
 
 
@@ -448,6 +494,8 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
 
             pw_cookies = _build_playwright_cookies(url, cookie_objects, cookie_str)
             if pw_cookies:
+                ck_doms = sorted(set(c.get("domain", "") for c in pw_cookies))[:6]
+                logger.info("[COOKIES] Injecting %s cookies for domains=%s", len(pw_cookies), ck_doms)
                 try:
                     await context.add_cookies(pw_cookies)
                 except Exception:
@@ -472,11 +520,19 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
                     else route.continue_(),
                 )
 
+            trace = []
+            def _log(msg: str):
+                logger.info(msg)
+                trace.append(msg)
+
+            _log(f"[START] url={url} viewport={viewport_mode}({vw}x{vh}) full_page={full_page} cookies={len(pw_cookies)} is_spa={is_spa}")
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=25000)
+            _log(f"[GOTO] status={resp.status if resp else 0} landed={page.url}")
 
             elapsed_wait = 0
             step_ms = 350
             min_wait = 1400 if is_spa else 550
+            ready_len = 0
             while elapsed_wait < wait_ms:
                 await page.wait_for_timeout(step_ms)
                 elapsed_wait += step_ms
@@ -489,23 +545,39 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
                             break
                     except Exception:
                         pass
+            _log(f"[HYDRATE] waited={elapsed_wait}ms text_len={ready_len}")
 
             if not disable_js:
-                await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
-                await page.wait_for_timeout(350)
+                c1 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
+                _log(f"[CLEAN-1] clicked={c1.get('clicked', [])[:6]} hidden={c1.get('hidden', 0)} onetap={c1.get('onetap', False)}")
+                # Instagram /accounts/onetap/ ("Save your login info?") handling: wait for redirect or re-navigate to target profile
+                if c1.get("onetap") or "/accounts/onetap" in (page.url or "").lower():
+                    await page.wait_for_timeout(1600)
+                    if "/accounts/onetap" in (page.url or "").lower() or "save your login info" in ((await page.evaluate("() => (document.body && document.body.innerText) || ''")) or "").lower():
+                        _log(f"[IG-ONETAP] Re-navigating directly to target {url}")
+                        resp = await page.goto(url, wait_until="domcontentloaded", timeout=22000)
+                        await page.wait_for_timeout(2000)
+                        c1b = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
+                        _log(f"[CLEAN-1B] landed={page.url} clicked={c1b.get('clicked', [])[:4]} hidden={c1b.get('hidden', 0)}")
+                else:
+                    await page.wait_for_timeout(300)
                 await page.evaluate(EAGER_IMG_JS)
-                await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
+                c2 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
+                scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
+                _log(f"[SCROLL+CLEAN-2] scroll_height={scroll_h}px hidden={c2.get('hidden', 0)}")
 
             title = (await page.title()) or ""
             text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
             img_bytes = await page.screenshot(type="jpeg", quality=quality, full_page=full_page)
             http_status = resp.status if resp else 200
             final_url = page.url
+            _log(f"[SHOT] status={http_status} bytes={len(img_bytes)} title={title[:60]!r} final_url={final_url}")
 
             await context.close()
             context = None
 
             screenshot_url = await _upload_to_cf_b2(img_bytes, cf_url, cf_tok)
+            _log(f"[UPLOAD] cf_b2_url={screenshot_url or 'base64_fallback'} total_ms={int((time.time() - t0) * 1000)}")
             dur_ms = int((time.time() - t0) * 1000)
             _STATS["captures_ok"] += 1
             _STATS["total_active_ms"] += dur_ms
@@ -520,12 +592,14 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
                 "latency_ms": dur_ms,
                 "total_active_minutes": round(_STATS["total_active_ms"] / 60000.0, 2),
                 "cookies_injected": len(pw_cookies),
+                "trace": trace,
             }
             if return_base64 or not screenshot_url:
                 out["image_base64"] = base64.b64encode(img_bytes).decode("ascii")
             return out
         except Exception as exc:
             _STATS["captures_err"] += 1
+            logger.error("[CAPTURE-ERROR] url=%s err=%s\n%s", url, exc, traceback.format_exc())
             if context is not None:
                 try:
                     await context.close()

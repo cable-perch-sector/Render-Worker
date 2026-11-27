@@ -79,8 +79,29 @@ STEALTH_INIT_JS = """
 CLEAN_OVERLAYS_AND_QR_JS = """
 () => {
   try {
+    // 1. Click dismiss / "Not now" / "Continue in browser" / "No thanks" buttons on IG, FB, X, Reddit, YouTube, Dailymotion, TikTok, etc.
+    const dismissTexts = new Set([
+      'not now', 'maybe later', 'no thanks', 'skip', 'dismiss', 'close', 'cancel',
+      'continue in browser', 'continue on web', 'stay on web', 'use web', 'continue',
+      'reject all', 'accept all', 'allow all cookies', 'accept cookies', 'i agree', 'got it',
+      'yes, i\x27m over 18', 'yes, i am over 18', 'continue to site', 'remind me later'
+    ]);
+    document.querySelectorAll('button, [role="button"], a').forEach(el => {
+      try {
+        const txt = (el.innerText || el.textContent || '').trim().toLowerCase().replace(/\s+/g, ' ');
+        if (!txt || txt.length > 36) return;
+        const inDialog = !!el.closest('[role="dialog"], [aria-modal="true"], [class*="modal" i], [class*="popup" i], [class*="overlay" i], [class*="sheet" i], [class*="banner" i], [class*="consent" i], [class*="prompt" i], [class*="interstitial" i]');
+        const isNotNow = (txt === 'not now' || txt === 'maybe later' || txt === 'no thanks' || txt === 'continue in browser' || txt === 'reject all' || txt === 'allow all cookies');
+        if (dismissTexts.has(txt) && (inDialog || isNotNow)) {
+          const st = window.getComputedStyle(el);
+          if (st.display !== 'none' && st.visibility !== 'hidden') el.click();
+        }
+      } catch (e) {}
+    });
+
     const closeSelectors = [
       'button[aria-label*="close" i]', 'button[aria-label*="dismiss" i]',
+      '[role="dialog"] button[aria-label*="close" i]',
       '.modal-close', '.popup-close', '.close-popup', '.close-modal',
       '[class*="close-btn" i]', '[id*="close-popup" i]', '[id*="close-modal" i]'
     ];
@@ -93,7 +114,8 @@ CLEAN_OVERLAYS_AND_QR_JS = """
       });
     });
 
-    const qrRe = /(qrcode|qr[-_]?code|chart\\.googleapis\\.com\\/chart\\?.*cht=qr|api\\.qrserver\\.com|quickchart\\.io\\/qr|goqr\\.me|scan\\s*qr|scan\\s*to\\s*join|join\\s*(our\\s*)?telegram|t\\.me\\/|download\\s*app\\s*qr)/i;
+    // 2. Remove QR code images/canvases/widgets & Telegram/App promo popups (HDHub4u & general)
+    const qrRe = /(qrcode|qr[-_]?code|chart\.googleapis\.com\/chart\?.*cht=qr|api\.qrserver\.com|quickchart\.io\/qr|goqr\.me|scan\s*qr|scan\s*to\s*join|join\s*(our\s*)?telegram|t\.me\/|download\s*app\s*qr)/i;
     document.querySelectorAll('img, svg, canvas, iframe').forEach(el => {
       const attrs = [
         el.getAttribute('src') || '',
@@ -111,17 +133,25 @@ CLEAN_OVERLAYS_AND_QR_JS = """
       }
     });
 
-    const overlayRe = /(qr[-_ ]?code|scan\\s*qr|join\\s*telegram|t\\.me\\/|cookie[-_ ]?(banner|consent|notice)|onetrust|fc-consent|adblock|disable\\s*adblock|popup[-_ ]?overlay|modal[-_ ]?backdrop)/i;
+    // 3. Hide leftover Social App-Nag, Save-Login-Info, Notifications, Cookie, QR & Adblock modals/overlays
+    const overlayRe = /(save\s*your\s*login\s*info|turn\s*on\s*notifications|open\s*(in\s*)?(the\s*)?(instagram|facebook|reddit|youtube|tiktok|x|twitter)?\s*app|get\s*the\s*app|use\s*the\s*app|see\s*reddit\s*in|qr[-_ ]?code|scan\s*qr|join\s*telegram|t\.me\/|cookie[-_ ]?(banner|consent|notice)|onetrust|fc-consent|adblock|disable\s*adblock|popup[-_ ]?overlay|modal[-_ ]?backdrop)/i;
     const vw = window.innerWidth || 390;
     const vh = window.innerHeight || 844;
-    document.querySelectorAll('div, section, aside, dialog').forEach(el => {
+    document.querySelectorAll('div, section, aside, dialog, [role="dialog"], [aria-modal="true"]').forEach(el => {
       if (el.tagName === 'HEADER' || el.tagName === 'NAV' || el.closest('header, nav')) return;
       const st = window.getComputedStyle(el);
       const pos = st.position;
       const z = parseInt(st.zIndex || '0', 10) || 0;
       const idCls = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
-      const txt = (el.innerText || '').slice(0, 300);
-      if ((pos === 'fixed' || pos === 'sticky' || pos === 'absolute') && z >= 50) {
+      const txt = (el.innerText || '').slice(0, 320);
+      const isModalRole = el.getAttribute('role') === 'dialog' || el.getAttribute('aria-modal') === 'true';
+
+      if (isModalRole && overlayRe.test(txt)) {
+        el.style.setProperty('display', 'none', 'important');
+        el.style.setProperty('pointer-events', 'none', 'important');
+        return;
+      }
+      if ((pos === 'fixed' || pos === 'sticky' || pos === 'absolute') && (z >= 40 || isModalRole)) {
         if (overlayRe.test(idCls) || overlayRe.test(txt)) {
           el.style.setProperty('display', 'none', 'important');
           el.style.setProperty('pointer-events', 'none', 'important');
@@ -136,9 +166,12 @@ CLEAN_OVERLAYS_AND_QR_JS = """
       }
     });
 
+    // 4. Unlock body & html scrolling so full-page start-to-end capture works on all sites
     document.documentElement.style.setProperty('overflow', 'auto', 'important');
+    document.documentElement.style.setProperty('height', 'auto', 'important');
     if (document.body) {
       document.body.style.setProperty('overflow', 'auto', 'important');
+      document.body.style.setProperty('height', 'auto', 'important');
       document.body.classList.remove('modal-open', 'no-scroll', 'overflow-hidden');
     }
   } catch (e) {}
@@ -155,8 +188,8 @@ async () => {
         img.src = ds;
       }
     });
-    const h = Math.min(document.body.scrollHeight || 2000, 12000);
-    for (let y = 0; y <= h; y += 1600) {
+    const h = Math.min(Math.max(document.body.scrollHeight || 2000, document.documentElement.scrollHeight || 2000), 20000);
+    for (let y = 0; y <= h; y += 1200) {
       window.scrollTo(0, y);
       await new Promise(r => setTimeout(r, 35));
     }
@@ -459,6 +492,7 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
 
             if not disable_js:
                 await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
+                await page.wait_for_timeout(350)
                 await page.evaluate(EAGER_IMG_JS)
                 await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
 

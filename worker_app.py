@@ -581,7 +581,7 @@ async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_accoun
 async def health():
     ram_mb = _get_container_ram_mb()
     logger.info("[HEALTH] OK | ram=%.1fMB/512MB captures_ok=%s captures_err=%s active_min=%.2f warm=%s", ram_mb, _STATS["captures_ok"], _STATS["captures_err"], _STATS["total_active_ms"] / 60000.0, bool(_PW_STATE.get("browser") and _PW_STATE["browser"].is_connected()))
-    return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512})
+    return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512, "version": "v3"})
 
 
 @app.get("/api/logs")
@@ -735,13 +735,30 @@ async def capture(request: Request, payload: Dict[str, Any], authorization: Opti
 
             elapsed_wait = 0
             step_ms = 1000
-            min_wait = 2000 if is_spa else 550
-            max_wait = max(wait_ms, 9500) if is_spa else wait_ms
+            user_wait_ms = max(0, min(int(wait_ms or 0), 20000))
+            min_wait = max(2000 if is_spa else 550, min(user_wait_ms, 15000))
+            max_wait = max(user_wait_ms, 9500) if is_spa else max(user_wait_ms, 1200)
             ready_len = 0
             splash_visible = False
+            scroll_steps_done = 0
             while elapsed_wait < max_wait:
                 await page.wait_for_timeout(step_ms)
                 elapsed_wait += step_ms
+                # Active incremental scrolling during wait_time so infinite-scroll SPAs & lazy feeds load deeper content
+                if not disable_js and full_page and elapsed_wait >= 1500 and scroll_steps_done < 8:
+                    try:
+                        await page.evaluate(
+                            """(step) => {
+                                const vh = window.innerHeight || 800;
+                                const maxY = Math.min(Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0), 12000);
+                                const targetY = Math.min(maxY, (step + 1) * Math.round(vh * 0.85));
+                                window.scrollTo(0, targetY);
+                            }""",
+                            scroll_steps_done,
+                        )
+                        scroll_steps_done += 1
+                    except Exception:
+                        pass
                 if elapsed_wait >= min_wait:
                     try:
                         st_info = await page.evaluate(
@@ -755,11 +772,17 @@ async def capture(request: Request, payload: Dict[str, Any], authorization: Opti
                         )
                         ready_len = int(st_info.get("len", 0))
                         splash_visible = bool(st_info.get("splash", False))
-                        if not splash_visible and (ready_len >= 140 or (is_spa and st_info.get("imgs", 0) >= 3 and ready_len >= 60)):
+                        if not splash_visible and elapsed_wait >= user_wait_ms and (ready_len >= 140 or (is_spa and st_info.get("imgs", 0) >= 3 and ready_len >= 60)):
                             break
                     except Exception:
                         pass
-            _log(f"[HYDRATE] waited={elapsed_wait}ms text_len={ready_len} splash={splash_visible} ram={_get_container_ram_mb()}MB")
+            if not disable_js and scroll_steps_done > 0:
+                try:
+                    await page.evaluate("() => window.scrollTo(0, 0)")
+                    await page.wait_for_timeout(250)
+                except Exception:
+                    pass
+            _log(f"[HYDRATE] waited={elapsed_wait}ms scrolls={scroll_steps_done} text_len={ready_len} splash={splash_visible} ram={_get_container_ram_mb()}MB")
 
             is_instagram = "instagram.com" in (page.url or url).lower()
             if not disable_js:

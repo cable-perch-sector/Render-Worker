@@ -39,6 +39,7 @@ from playwright.async_api import async_playwright
 IST_OFFSET = timezone(timedelta(hours=5, minutes=30))
 
 _LOG_RING = deque(maxlen=1500)
+WORKER_NAME = (os.getenv("WORKER_NAME") or os.getenv("RENDER_SERVICE_NAME") or "Render-Worker").strip()
 
 
 def _get_container_ram_mb() -> float:
@@ -86,7 +87,7 @@ def _emit_render_log(level: str, msg: str) -> str:
     """Writes immediately to unbuffered stdout AND in-memory ring buffer for /logs & /logs.txt."""
     ts = datetime.now(IST_OFFSET).strftime("%Y-%m-%d %H:%M:%S")
     safe_msg = _mask_worker_secrets(msg)
-    line = f"[{ts}] [{level}] [RENDER-WORKER] {safe_msg}"
+    line = f"[{ts}] [{level}] [{WORKER_NAME}] {safe_msg}"
     _LOG_RING.append(line)
     try:
         sys.stdout.write(line + "\n")
@@ -108,7 +109,7 @@ class _RenderLoggerProxy:
 
 logger = _RenderLoggerProxy()
 
-app = FastAPI(title="Trackly Render Browser Worker v11", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Trackly Render Browser Worker v12", docs_url=None, redoc_url=None, openapi_url=None)
 
 RENDER_WORKER_API = (os.getenv("RENDER_WORKER_API") or "").strip()
 CF_B2_WORKER_URL = (os.getenv("CF_B2_WORKER_URL") or "").strip().rstrip("/")
@@ -127,7 +128,7 @@ _STATS: Dict[str, Any] = {
 # Warm persistent Playwright/Browser handle (recycled every 25 captures to keep RAM < 280MB)
 _PW_STATE: Dict[str, Any] = {"pw": None, "browser": None, "uses": 0}
 _MAX_USES_PER_BROWSER = 6
-_RAM_RECYCLE_MB = float(os.getenv("RAM_RECYCLE_MB") or "275")
+_RAM_RECYCLE_MB = float(os.getenv("RAM_RECYCLE_MB") or "260")
 
 LOW_MEM_CHROMIUM_ARGS = [
     "--no-sandbox",
@@ -290,9 +291,9 @@ CLEAN_OVERLAYS_AND_QR_JS = r"""
 """
 
 EAGER_IMG_JS = r"""
-async () => {
-  const report = { clicked: [], hidden: 0, onetap: false };
+async (maxScroll) => {
   try {
+    const cap = Number(maxScroll) || 10000;
     document.querySelectorAll('img').forEach(img => {
       img.loading = 'eager';
       const ds = img.getAttribute('data-src') || img.getAttribute('data-lazy-src') || img.getAttribute('data-original');
@@ -300,13 +301,13 @@ async () => {
         img.src = ds;
       }
     });
-    const h = Math.min(Math.max(document.body.scrollHeight || 1600, document.documentElement.scrollHeight || 1600), 4200);
-    for (let y = 0; y <= h; y += 1200) {
+    const h = Math.min(Math.max(document.body.scrollHeight || 1600, document.documentElement.scrollHeight || 1600), cap);
+    for (let y = 0; y <= h; y += 1800) {
       window.scrollTo(0, y);
-      await new Promise(r => setTimeout(r, 35));
+      await new Promise(r => setTimeout(r, 45));
     }
     window.scrollTo(0, 0);
-    await new Promise(r => setTimeout(r, 140));
+    await new Promise(r => setTimeout(r, 150));
   } catch (e) {}
 }
 """
@@ -499,7 +500,7 @@ async def _close_warm_browser():
 
 @app.on_event("startup")
 async def _on_startup():
-    logger.info("[BOOT] Trackly Render Worker v11 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
+    logger.info("[BOOT] Trackly Render Worker v12 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
 
 @app.on_event("shutdown")
 async def _on_shutdown():
@@ -564,12 +565,13 @@ async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_accoun
 async def health():
     ram_mb = _get_container_ram_mb()
     logger.info("[HEALTH] OK | ram=%.1fMB/512MB captures_ok=%s captures_err=%s active_min=%.2f warm=%s", ram_mb, _STATS["captures_ok"], _STATS["captures_err"], _STATS["total_active_ms"] / 60000.0, bool(_PW_STATE.get("browser") and _PW_STATE["browser"].is_connected()))
-    return JSONResponse({"ok": True, "ram_mb": ram_mb, "ram_limit_mb": 512})
+    return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512})
 
 
 @app.get("/api/logs")
 async def api_worker_logs():
     return {
+        "worker": WORKER_NAME,
         "lines": list(_LOG_RING),
         "count": len(_LOG_RING),
         "ram_mb": _get_container_ram_mb(),
@@ -592,7 +594,7 @@ async def download_worker_logs_txt():
     text = "\n".join(_LOG_RING) + "\n"
     return PlainTextResponse(
         content=text,
-        headers={"Content-Disposition": "attachment; filename=worker-logs.txt", "Cache-Control": "no-store"},
+        headers={"Content-Disposition": f"attachment; filename={WORKER_NAME}-logs.txt", "Cache-Control": "no-store"},
     )
 
 
@@ -600,7 +602,7 @@ async def download_worker_logs_txt():
 async def worker_live_logs_page():
     logo = "https://host.shortz.workers.dev/dl/e8f2dc005c24e61af710521b2343b6f5142ad0afbf16a788/92192.png"
     return HTMLResponse(
-        f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Trackly Render Worker — Live Logs</title><link rel="icon" href="{logo}"><style>body{{margin:0;background:#0b1120;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;display:flex;flex-direction:column;height:100vh;height:100dvh}}.bar{{background:#111827;border-bottom:1px solid #1f2937;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}}.brand{{display:flex;align-items:center;gap:8px;font-family:-apple-system,sans-serif;font-weight:800;font-size:15px}}.pill{{font-family:-apple-system,sans-serif;font-size:12px;padding:3px 9px;border-radius:99px;background:#1e293b;border:1px solid #334155;color:#93c5fd}}.btns{{display:flex;gap:6px;flex-wrap:wrap;align-items:center}}button,a.btn,input{{font-family:-apple-system,sans-serif;font-size:12.5px;border-radius:7px;border:1px solid #334155;background:#1e293b;color:#f8fafc;padding:6px 11px;cursor:pointer;text-decoration:none}}a.primary{{background:#2563eb;border-color:#2563eb}}input{{width:160px;outline:none}}pre{{flex:1;margin:0;padding:14px;overflow:auto;font-size:12.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word}}</style></head><body><div class="bar"><div class="brand"><img src="{logo}" width="22" height="22" style="border-radius:50%"/>Render Worker Live Logs <span id="ram" class="pill">RAM: --</span> <span id="cnt" style="font-size:12px;color:#94a3b8;font-weight:500"></span></div><div class="btns"><input id="flt" placeholder="Filter logs..." oninput="render()"/><button id="syncBtn" onclick="toggleSync()">⏸ Pause Sync</button><button onclick="copyLogs()">📋 Copy</button><a class="btn primary" href="/logs.txt" download="worker-logs.txt">⬇ logs.txt</a></div></div><pre id="out">Loading worker logs...</pre><script>let allLines=[],syncOn=true;async function pull(){{try{{const r=await fetch('/api/logs');const d=await r.json();allLines=d.lines||[];document.getElementById('ram').textContent='RAM: '+(d.ram_mb||0)+' / '+(d.ram_limit_mb||512)+' MB · OK '+(d.captures_ok||0);render();}}catch(e){{}}}}function render(){{const q=(document.getElementById('flt').value||'').toLowerCase();const f=q?allLines.filter(l=>l.toLowerCase().includes(q)):allLines;document.getElementById('cnt').textContent='('+f.length+' lines)';const pre=document.getElementById('out');const atBot=pre.scrollHeight-pre.scrollTop-pre.clientHeight<60;pre.textContent=f.length?f.join('\n'):'No worker logs captured yet.';if(atBot)pre.scrollTop=pre.scrollHeight;}}function toggleSync(){{syncOn=!syncOn;document.getElementById('syncBtn').textContent=syncOn?'⏸ Pause Sync':'▶ Resume Sync';}}function copyLogs(){{navigator.clipboard?.writeText(document.getElementById('out').textContent);alert('Worker logs copied!');}}pull();setInterval(()=>{{if(syncOn)pull();}},2000);</script></body></html>""",
+        f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>{WORKER_NAME} — Live Logs</title><link rel="icon" href="{logo}"><style>body{{margin:0;background:#0b1120;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;display:flex;flex-direction:column;height:100vh;height:100dvh}}.bar{{background:#111827;border-bottom:1px solid #1f2937;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}}.brand{{display:flex;align-items:center;gap:8px;font-family:-apple-system,sans-serif;font-weight:800;font-size:15px}}.pill{{font-family:-apple-system,sans-serif;font-size:12px;padding:3px 9px;border-radius:99px;background:#1e293b;border:1px solid #334155;color:#93c5fd}}.btns{{display:flex;gap:6px;flex-wrap:wrap;align-items:center}}button,a.btn,input{{font-family:-apple-system,sans-serif;font-size:12.5px;border-radius:7px;border:1px solid #334155;background:#1e293b;color:#f8fafc;padding:6px 11px;cursor:pointer;text-decoration:none}}a.primary{{background:#2563eb;border-color:#2563eb}}input{{width:160px;outline:none}}pre{{flex:1;margin:0;padding:14px;overflow:auto;font-size:12.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word}}</style></head><body><div class="bar"><div class="brand"><img src="{logo}" width="22" height="22" style="border-radius:50%"/>{WORKER_NAME} Live Logs <span id="ram" class="pill">RAM: --</span> <span id="cnt" style="font-size:12px;color:#94a3b8;font-weight:500"></span></div><div class="btns"><input id="flt" placeholder="Filter logs..." oninput="render()"/><button id="syncBtn" onclick="toggleSync()">⏸ Pause Sync</button><button onclick="copyLogs()">📋 Copy</button><a class="btn primary" href="/logs.txt" download="{WORKER_NAME}-logs.txt">⬇ {WORKER_NAME}-logs.txt</a></div></div><pre id="out">Loading worker logs...</pre><script>let allLines=[],syncOn=true;async function pull(){{try{{const r=await fetch('/api/logs');const d=await r.json();allLines=d.lines||[];document.getElementById('ram').textContent='RAM: '+(d.ram_mb||0)+' / '+(d.ram_limit_mb||512)+' MB · OK '+(d.captures_ok||0);render();}}catch(e){{}}}}function render(){{const q=(document.getElementById('flt').value||'').toLowerCase();const f=q?allLines.filter(l=>l.toLowerCase().includes(q)):allLines;document.getElementById('cnt').textContent='('+f.length+' lines)';const pre=document.getElementById('out');const atBot=pre.scrollHeight-pre.scrollTop-pre.clientHeight<60;pre.textContent=f.length?f.join('\n'):'No worker logs captured yet.';if(atBot)pre.scrollTop=pre.scrollHeight;}}function toggleSync(){{syncOn=!syncOn;document.getElementById('syncBtn').textContent=syncOn?'⏸ Pause Sync':'▶ Resume Sync';}}function copyLogs(){{navigator.clipboard?.writeText(document.getElementById('out').textContent);alert('Worker logs copied!');}}pull();setInterval(()=>{{if(syncOn)pull();}},2000);</script></body></html>""",
         headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow, noarchive"},
     )
 
@@ -639,7 +641,7 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
     cookie_str = str(payload.get("cookies") or "").strip()
     cookie_objects = payload.get("cookie_objects")
     has_cookies = bool(cookie_str or (isinstance(cookie_objects, list) and len(cookie_objects) > 0))
-    is_spa = bool(payload.get("is_spa_or_cookie", False)) or has_cookies or any(
+    is_spa = any(
         d in url.lower() for d in ("x.com", "twitter.com", "instagram.com", "threads.net", "reddit.com", "youtube.com", "tiktok.com", "linkedin.com", "facebook.com")
     )
     default_wait = 4200 if is_spa else 1100
@@ -699,7 +701,7 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
                         "chart.googleapis.com/chart?cht=qr", "api.qrserver.com/v1/create-qr-code",
                         "quickchart.io/qr"
                     ))
-                    or route.request.resource_type in ("media", "font")
+                    or route.request.resource_type in ("media", "font", "websocket", "eventsource")
                     else route.continue_(),
                 )
 
@@ -713,7 +715,7 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
             _log(f"[GOTO] status={resp.status if resp else 0} landed={page.url}")
 
             elapsed_wait = 0
-            step_ms = 400
+            step_ms = 1000
             min_wait = 2000 if is_spa else 550
             max_wait = max(wait_ms, 9500) if is_spa else wait_ms
             ready_len = 0
@@ -754,7 +756,7 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
                         _log(f"[CLEAN-1B] landed={page.url} clicked={c1b.get('clicked', [])[:4]} hidden={c1b.get('hidden', 0)}")
                 else:
                     await page.wait_for_timeout(300)
-                await page.evaluate(EAGER_IMG_JS)
+                await page.evaluate(EAGER_IMG_JS, 3500 if is_spa else 11000)
                 c2 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
                 scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
                 _log(f"[SCROLL+CLEAN-2] scroll_height={scroll_h}px hidden={c2.get('hidden', 0)}")
@@ -763,7 +765,9 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
             text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
             shot_kwargs: Dict[str, Any] = {"type": "jpeg", "quality": quality}
             if full_page:
-                doc_h = await page.evaluate("() => Math.min(4800, Math.max(document.body ? document.body.scrollHeight : 900, document.documentElement ? document.documentElement.scrollHeight : 900))")
+                max_cap = 4500 if is_spa else 14000
+                doc_h = await page.evaluate(f"() => Math.min({max_cap}, Math.max(document.body ? document.body.scrollHeight : 900, document.documentElement ? document.documentElement.scrollHeight : 900))")
+                shot_kwargs["full_page"] = True
                 shot_kwargs["clip"] = {"x": 0, "y": 0, "width": vw, "height": max(vh, int(doc_h or vh))}
             img_bytes = await page.screenshot(**shot_kwargs)
             # Anti-Splash-Screen Retry (e.g. 7.5KB Instagram "from Meta" splash screen)
@@ -772,7 +776,7 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
                 await page.wait_for_timeout(3500)
                 if not disable_js:
                     await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
-                    await page.evaluate(EAGER_IMG_JS)
+                    await page.evaluate(EAGER_IMG_JS, 3500 if is_spa else 11000)
                 text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
                 img_bytes = await page.screenshot(**shot_kwargs)
             http_status = resp.status if resp else 200
@@ -783,7 +787,7 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
             await context.close()
             context = None
             gc.collect()
-            if _get_container_ram_mb() >= _RAM_RECYCLE_MB:
+            if is_spa or _get_container_ram_mb() >= _RAM_RECYCLE_MB:
                 _log(f"[RAM-GUARD] RAM {_get_container_ram_mb()}MB >= {_RAM_RECYCLE_MB}MB — recycling Chromium proactively to prevent 512MB OOM")
                 await _close_warm_browser()
                 gc.collect()
@@ -807,6 +811,7 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
     _STATS["total_active_ms"] += dur_ms
     out: Dict[str, Any] = {
         "ok": True,
+        "worker": WORKER_NAME,
         "url": final_url,
         "title": title[:160],
         "http_status": http_status,

@@ -15,7 +15,10 @@ Trackly Render Free Tier Headless Browser Worker v6 — Turbo Warm-Browser Editi
 import asyncio
 import base64
 import hashlib
+import hmac
+import ipaddress
 import logging
+import socket
 import sys
 import traceback
 import os
@@ -57,11 +60,12 @@ class _RenderLoggerProxy:
 
 logger = _RenderLoggerProxy()
 
-app = FastAPI(title="Trackly Render Browser Worker v9", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Trackly Render Browser Worker v10", docs_url=None, redoc_url=None, openapi_url=None)
 
 RENDER_WORKER_API = (os.getenv("RENDER_WORKER_API") or "").strip()
 CF_B2_WORKER_URL = (os.getenv("CF_B2_WORKER_URL") or "").strip().rstrip("/")
 CF_B2_API_TOKEN = (os.getenv("CF_B2_API_TOKEN") or "").strip()
+CF_B2_ACCOUNT = (os.getenv("CF_B2_ACCOUNT") or "a").strip() or "a"
 
 _BROWSER_LOCK = asyncio.Semaphore(1)
 _START_MONO = time.time()
@@ -95,19 +99,35 @@ LOW_MEM_CHROMIUM_ARGS = [
     "--js-flags=--max-old-space-size=192",
 ]
 
-STEALTH_INIT_JS = """
+STEALTH_INIT_JS = r"""
 (() => {
-  const report = { clicked: [], hidden: 0, onetap: false };
   try {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
     Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
-    Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
-    if (!window.chrome) window.chrome = { runtime: {} };
+    Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
+    Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
+    if (!window.chrome) window.chrome = { runtime: {}, loadTimes: () => ({}), csi: () => ({}) };
+    if (window.navigator && window.navigator.permissions && window.navigator.permissions.query) {
+      const origQuery = window.navigator.permissions.query.bind(window.navigator.permissions);
+      window.navigator.permissions.query = (p) => (
+        p && p.name === 'notifications'
+          ? Promise.resolve({ state: Notification.permission })
+          : origQuery(p)
+      );
+    }
+    try {
+      const getParam = WebGLRenderingContext.prototype.getParameter;
+      WebGLRenderingContext.prototype.getParameter = function(param) {
+        if (param === 37445) return 'Google Inc. (Qualcomm)';
+        if (param === 37446) return 'ANGLE (Qualcomm, Adreno (TM) 740, OpenGL ES 3.2)';
+        return getParam.apply(this, arguments);
+      };
+    } catch (e) {}
   } catch (e) {}
 })();
 """
 
-CLEAN_OVERLAYS_AND_QR_JS = """
+CLEAN_OVERLAYS_AND_QR_JS = r"""
 () => {
   const report = { clicked: [], hidden: 0, onetap: false };
   try {
@@ -116,7 +136,7 @@ CLEAN_OVERLAYS_AND_QR_JS = """
       'not now', 'maybe later', 'no thanks', 'skip', 'dismiss', 'close', 'cancel',
       'continue in browser', 'continue on web', 'stay on web', 'use web', 'continue',
       'reject all', 'accept all', 'allow all cookies', 'accept cookies', 'i agree', 'got it',
-      'yes, i\x27m over 18', 'yes, i am over 18', 'continue to site', 'remind me later'
+      "yes, i'm over 18", 'yes, i am over 18', 'continue to site', 'remind me later'
     ]);
     document.querySelectorAll('button, [role="button"], a').forEach(el => {
       try {
@@ -213,7 +233,7 @@ CLEAN_OVERLAYS_AND_QR_JS = """
 }
 """
 
-EAGER_IMG_JS = """
+EAGER_IMG_JS = r"""
 async () => {
   const report = { clicked: [], hidden: 0, onetap: false };
   try {
@@ -237,9 +257,12 @@ async () => {
 
 
 def _strip_download_params(url: str) -> str:
-    """Ensures workers.dev URLs open as inline browser previews (no ?dl=1 or ?download=1)."""
+    """Ensures unsigned legacy workers.dev URLs open as inline previews; NEVER tampers with v7 signed URLs."""
     u = (url or "").strip()
     if not u or "workers.dev" not in u.lower():
+        return u
+    low = u.lower()
+    if "signature=" in low or "&sig=" in low or "?sig=" in low or "ed25519_sig=" in low:
         return u
     try:
         p = urlparse(u)
@@ -251,21 +274,46 @@ def _strip_download_params(url: str) -> str:
 
 def _check_auth(auth_header: Optional[str]):
     if not RENDER_WORKER_API:
-        return
-    token = (auth_header or "").replace("Bearer ", "").replace("bearer ", "").strip()
-    if token != RENDER_WORKER_API:
+        logger.error("[AUTH-FAIL] RENDER_WORKER_API env var not configured; rejecting request (fail-closed)")
+        raise HTTPException(status_code=503, detail="Worker RENDER_WORKER_API not configured")
+    raw = (auth_header or "").strip()
+    token = raw[7:].strip() if raw.lower().startswith("bearer ") else raw
+    if not token or not hmac.compare_digest(token, RENDER_WORKER_API):
         logger.warning("[AUTH-FAIL] Rejected unauthorized request (bad RENDER_WORKER_API token)")
         raise HTTPException(status_code=401, detail="Invalid RENDER_WORKER_API token")
 
 
+def _is_private_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str.strip())
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+    except ValueError:
+        return True
+
+
 def _validate_url(url: str) -> str:
     u = (url or "").strip()
-    if not u.startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="Only http/https URLs allowed")
+    if not u.startswith(("http://", "https://")) or len(u) > 2048:
+        raise HTTPException(status_code=400, detail="Only valid http/https URLs allowed")
     p = urlparse(u)
-    host = (p.hostname or "").lower()
-    if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.startswith(("10.", "192.168.", "169.254.")):
+    host = (p.hostname or "").strip().lower()
+    if not host or host in ("localhost", "localhost.localdomain", "metadata.google.internal", "metadata"):
         raise HTTPException(status_code=400, detail="Private/local URLs blocked")
+    try:
+        ipaddress.ip_address(host)
+        if _is_private_ip(host):
+            raise HTTPException(status_code=400, detail="Private/reserved IP blocked")
+    except ValueError:
+        try:
+            for info in socket.getaddrinfo(host, None):
+                if _is_private_ip(info[4][0]):
+                    raise HTTPException(status_code=400, detail="Hostname resolves to private IP")
+        except HTTPException:
+            raise
+        except Exception:
+            pass
     return u
 
 
@@ -352,7 +400,7 @@ def _build_playwright_cookies(url: str, cookie_objects: Any, cookie_str: str) ->
                 if host.endswith("x.com"):
                     _add_one(k.strip(), v.strip(), ".twitter.com", "/", True, False, "Lax")
 
-    return out[:60]
+    return out[:150]
 
 
 async def _get_warm_browser():
@@ -403,28 +451,56 @@ async def _on_shutdown():
     await _close_warm_browser()
 
 
-async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str) -> str:
+async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_account: str = "") -> str:
+    """Uploads snapshot to Cloudflare B2 Gateway v7 and ALWAYS returns a browser-previewable URL (never tampering with signatures)."""
     if not (cf_url and cf_tok and img_bytes):
         return ""
-    sha1_hex = hashlib.sha1(img_bytes).hexdigest()
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    fname = f"snapshots/RW-{stamp}-{sha1_hex[:10]}.jpg"
+    base = cf_url.rstrip("/")
+    acct = (cf_account or CF_B2_ACCOUNT or "a").strip()
+    sha256_hex = hashlib.sha256(img_bytes).hexdigest()
+    stamp = datetime.now(IST_OFFSET).strftime("%Y%m%d-%H%M%S")
+    fname = f"snapshots/RW-{stamp}-{sha256_hex[:10]}.jpg"
+    headers = {
+        "Authorization": f"Bearer {cf_tok}",
+        "X-B2-Account": acct,
+        "X-File-Name": fname,
+        "X-Dedupe": "1",
+        "Content-Type": "image/jpeg",
+    }
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            resp = await client.post(
-                f"{cf_url.rstrip('/')}/api/upload",
-                headers={
-                    "Authorization": f"Bearer {cf_tok}",
-                    "X-B2-Account": "a",
-                    "X-File-Name": fname,
-                    "Content-Type": "image/jpeg",
-                },
-                content=img_bytes,
-            )
-            if resp.status_code == 200:
-                return _strip_download_params(str(resp.json().get("url") or ""))
-    except Exception:
-        pass
+        async with httpx.AsyncClient(timeout=22.0) as client:
+            resp = await client.post(f"{base}/api/v1/files/upload", headers=headers, content=img_bytes)
+            if resp.status_code in (404, 405):
+                resp = await client.post(f"{base}/api/upload", headers=headers, content=img_bytes)
+            ct = (resp.headers.get("content-type") or "").lower()
+            if resp.status_code not in (200, 201) or "json" not in ct:
+                logger.warning("[CF-B2-ERR] status=%s ct=%s body=%r", resp.status_code, ct, (resp.text or "")[:120])
+                return ""
+            j = resp.json()
+            # 1. Prefer v7 native browser preview_url directly
+            prev_url = str(j.get("preview_url") or (j.get("urls") or {}).get("preview") or (j.get("file") or {}).get("preview_url") or "").strip()
+            if prev_url:
+                return prev_url
+            raw_url = str(j.get("url") or (j.get("urls") or {}).get("inline") or (j.get("file") or {}).get("url") or "").strip()
+            file_id = j.get("id") or (j.get("file") or {}).get("id") or j.get("token")
+            # 2. If v7 returned a signed download=true URL, mint a proper signed preview URL instead of tampering with signature
+            if raw_url and ("signature=" in raw_url.lower() or "download=true" in raw_url.lower()) and file_id:
+                try:
+                    s_resp = await client.post(
+                        f"{base}/api/v1/files/{file_id}/sign",
+                        headers={"Authorization": f"Bearer {cf_tok}", "Content-Type": "application/json"},
+                        json={"expires_in": 31536000, "permission": "read", "preview": True, "download": False},
+                    )
+                    if s_resp.status_code == 200 and "json" in (s_resp.headers.get("content-type") or "").lower():
+                        sj = s_resp.json()
+                        minted = str(sj.get("preview_url") or sj.get("url") or sj.get("signed_url") or "").strip()
+                        if minted:
+                            return minted
+                except Exception as _se:
+                    logger.warning("[CF-B2-SIGN-WARN] %s", _se)
+            return _strip_download_params(raw_url)
+    except Exception as exc:
+        logger.warning("[CF-B2-ERR] %s: %s", type(exc).__name__, exc)
     return ""
 
 
@@ -462,6 +538,7 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
     return_base64 = bool(payload.get("return_base64", False))
     cf_url = str(payload.get("cf_b2_worker_url") or CF_B2_WORKER_URL).strip()
     cf_tok = str(payload.get("cf_b2_api_token") or CF_B2_API_TOKEN).strip()
+    cf_acct = str(payload.get("cf_b2_account") or CF_B2_ACCOUNT).strip()
     cookie_str = str(payload.get("cookies") or "").strip()
     cookie_objects = payload.get("cookie_objects")
     has_cookies = bool(cookie_str or (isinstance(cookie_objects, list) and len(cookie_objects) > 0))
@@ -478,17 +555,26 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
             browser = await _get_warm_browser()
             vw, vh = (390, 844) if viewport_mode == "mobile" else ((768, 1024) if viewport_mode == "tablet" else (1280, 800))
             ua = (
-                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.6478.122 Mobile Safari/537.36"
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.135 Mobile Safari/537.36"
                 if mobile
-                else "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.6478.122 Safari/537.36"
+                else "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.135 Safari/537.36"
             )
+            ch_headers = {
+                "Sec-CH-UA": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+                "Sec-CH-UA-Mobile": "?1" if mobile else "?0",
+                "Sec-CH-UA-Platform": '"Android"' if mobile else '"Windows"',
+                "Accept-Language": "en-US,en;q=0.9",
+            }
             context = await browser.new_context(
                 viewport={"width": vw, "height": vh},
+                device_scale_factor=2.5 if mobile else (2.0 if viewport_mode == "tablet" else 1.0),
                 is_mobile=mobile,
-                has_touch=mobile,
+                has_touch=(mobile or viewport_mode == "tablet"),
                 java_script_enabled=not disable_js,
                 user_agent=ua,
+                extra_http_headers=ch_headers,
                 locale="en-US",
+                timezone_id="Asia/Kolkata",
             )
             await context.add_init_script(STEALTH_INIT_JS)
 
@@ -575,28 +661,6 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
 
             await context.close()
             context = None
-
-            screenshot_url = await _upload_to_cf_b2(img_bytes, cf_url, cf_tok)
-            _log(f"[UPLOAD] cf_b2_url={screenshot_url or 'base64_fallback'} total_ms={int((time.time() - t0) * 1000)}")
-            dur_ms = int((time.time() - t0) * 1000)
-            _STATS["captures_ok"] += 1
-            _STATS["total_active_ms"] += dur_ms
-            out: Dict[str, Any] = {
-                "ok": True,
-                "url": final_url,
-                "title": title[:160],
-                "http_status": http_status,
-                "screenshot_url": screenshot_url,
-                "image_bytes_size": len(img_bytes),
-                "text": (text or "")[:15000],
-                "latency_ms": dur_ms,
-                "total_active_minutes": round(_STATS["total_active_ms"] / 60000.0, 2),
-                "cookies_injected": len(pw_cookies),
-                "trace": trace,
-            }
-            if return_base64 or not screenshot_url:
-                out["image_base64"] = base64.b64encode(img_bytes).decode("ascii")
-            return out
         except Exception as exc:
             _STATS["captures_err"] += 1
             logger.error("[CAPTURE-ERROR] url=%s err=%s\n%s", url, exc, traceback.format_exc())
@@ -608,3 +672,27 @@ async def capture(payload: Dict[str, Any], authorization: Optional[str] = Header
             # Reset warm browser on unexpected Playwright crash
             await _close_warm_browser()
             raise HTTPException(status_code=502, detail=f"Capture failed: {exc}")
+
+    # Upload outside _BROWSER_LOCK so next capture can start immediately!
+    screenshot_url = await _upload_to_cf_b2(img_bytes, cf_url, cf_tok, cf_acct)
+    dur_ms = int((time.time() - t0) * 1000)
+    _log(f"[UPLOAD] cf_b2_url={screenshot_url or 'base64_fallback'} total_ms={dur_ms}")
+    _STATS["captures_ok"] += 1
+    _STATS["total_active_ms"] += dur_ms
+    out: Dict[str, Any] = {
+        "ok": True,
+        "url": final_url,
+        "title": title[:160],
+        "http_status": http_status,
+        "screenshot_url": screenshot_url,
+        "preview_url": screenshot_url,
+        "image_bytes_size": len(img_bytes),
+        "text": (text or "")[:15000],
+        "latency_ms": dur_ms,
+        "total_active_minutes": round(_STATS["total_active_ms"] / 60000.0, 2),
+        "cookies_injected": len(pw_cookies),
+        "trace": trace,
+    }
+    if return_base64 or not screenshot_url:
+        out["image_base64"] = base64.b64encode(img_bytes).decode("ascii")
+    return out

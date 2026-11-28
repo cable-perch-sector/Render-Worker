@@ -109,6 +109,7 @@ class _RenderLoggerProxy:
 
 logger = _RenderLoggerProxy()
 
+_SESSION_TX_BYTES = 0
 app = FastAPI(title="Trackly Render Browser Worker v2", docs_url=None, redoc_url=None, openapi_url=None)
 
 ALLOWED_TRACKLY_ORIGINS = {
@@ -533,7 +534,7 @@ async def _close_warm_browser():
 
 @app.on_event("startup")
 async def _on_startup():
-    logger.info("[BOOT] Trackly Render Worker v7 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
+    logger.info("[BOOT] Trackly Render Worker v8 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
 
 @app.on_event("shutdown")
 async def _on_shutdown():
@@ -599,7 +600,7 @@ async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_accoun
 async def health():
     ram_mb = _get_container_ram_mb()
     logger.info("[HEALTH] OK | ram=%.1fMB/512MB captures_ok=%s captures_err=%s active_min=%.2f warm=%s", ram_mb, _STATS["captures_ok"], _STATS["captures_err"], _STATS["total_active_ms"] / 60000.0, bool(_PW_STATE.get("browser") and _PW_STATE["browser"].is_connected()))
-    return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512, "version": "v7"})
+    return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512, "version": "v8", "session_tx_mb": round(_SESSION_TX_BYTES / 1048576.0, 2)})
 
 
 @app.get("/api/logs")
@@ -915,7 +916,7 @@ async def capture(request: Request, payload: Dict[str, Any], authorization: Opti
             title = (await page.title()) or ""
             text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
             doc_h_raw = int(await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 900, document.documentElement ? document.documentElement.scrollHeight : 900)") or vh)
-            eff_quality = min(quality, 60) if doc_h_raw > 10000 else quality
+            eff_quality = min(quality, 52) if doc_h_raw > 8000 else min(quality, 62)
             shot_kwargs: Dict[str, Any] = {"type": "jpeg", "quality": eff_quality}
             if full_page:
                 shot_kwargs["full_page"] = True
@@ -935,7 +936,9 @@ async def capture(request: Request, payload: Dict[str, Any], authorization: Opti
             http_status = resp.status if resp else 200
             final_url = page.url
             ram_now = _get_container_ram_mb()
-            _log(f"[SHOT] status={http_status} bytes={len(img_bytes)} ram={ram_now}MB/512MB title={title[:60]!r} final_url={final_url}")
+            global _SESSION_TX_BYTES
+            _SESSION_TX_BYTES += len(img_bytes)
+            _log(f"[BW-WORKER] [SHOT] status={http_status} shot_kb={len(img_bytes)/1024:.1f}KB q={eff_quality} session_tx={_SESSION_TX_BYTES/1048576:.2f}MB ram={ram_now}MB/512MB title={title[:50]!r}")
 
             await context.close()
             context = None

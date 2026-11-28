@@ -515,7 +515,7 @@ async def _close_warm_browser():
 
 @app.on_event("startup")
 async def _on_startup():
-    logger.info("[BOOT] Trackly Render Worker v4 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
+    logger.info("[BOOT] Trackly Render Worker v5 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
 
 @app.on_event("shutdown")
 async def _on_shutdown():
@@ -581,7 +581,7 @@ async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_accoun
 async def health():
     ram_mb = _get_container_ram_mb()
     logger.info("[HEALTH] OK | ram=%.1fMB/512MB captures_ok=%s captures_err=%s active_min=%.2f warm=%s", ram_mb, _STATS["captures_ok"], _STATS["captures_err"], _STATS["total_active_ms"] / 60000.0, bool(_PW_STATE.get("browser") and _PW_STATE["browser"].is_connected()))
-    return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512, "version": "v4"})
+    return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512, "version": "v5"})
 
 
 @app.get("/api/logs")
@@ -789,23 +789,39 @@ async def capture(request: Request, payload: Dict[str, Any], authorization: Opti
                 if is_instagram:
                     # SAFE ZERO-CRASH INSTAGRAM HANDLER: Native Playwright clicks ONLY (never hide React root nodes -> zero white screen!)
                     ig_dismissed = []
-                    for _attempt in range(2):
+                    for _attempt in range(3):
+                        clicked_this_round = False
                         for _sel in (
                             'button:has-text("Not now")',
                             '[role="button"]:has-text("Not now")',
+                            'div:text-is("Not now")',
+                            'span:text-is("Not now")',
                             'button:has-text("Not Now")',
                             '[role="button"]:has-text("Not Now")',
                             'button[aria-label="Close"]',
                             '[role="button"][aria-label="Close"]',
                             'svg[aria-label="Close"]',
+                            '[role="dialog"] button:has(svg)',
                         ):
                             try:
                                 loc = page.locator(_sel).first
-                                if await loc.is_visible(timeout=450):
-                                    await loc.click(timeout=1200)
+                                if await loc.is_visible(timeout=700):
+                                    await loc.click(timeout=1500, force=True)
                                     ig_dismissed.append(_sel)
-                                    await page.wait_for_timeout(700)
+                                    clicked_this_round = True
+                                    await page.wait_for_timeout(1200)
                                     break
+                            except Exception:
+                                pass
+                        if not clicked_this_round:
+                            try:
+                                has_save_modal = await page.evaluate("() => (document.body && document.body.innerText || '').toLowerCase().includes('save your login info')")
+                                if has_save_modal:
+                                    await page.keyboard.press("Escape")
+                                    await page.wait_for_timeout(600)
+                                    await page.mouse.click(vw - 34, 62)
+                                    ig_dismissed.append("close_dialog_x")
+                                    await page.wait_for_timeout(1200)
                             except Exception:
                                 pass
                         if "/accounts/onetap" in (page.url or "").lower():

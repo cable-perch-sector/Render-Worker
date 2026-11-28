@@ -515,7 +515,7 @@ async def _close_warm_browser():
 
 @app.on_event("startup")
 async def _on_startup():
-    logger.info("[BOOT] Trackly Render Worker v5 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
+    logger.info("[BOOT] Trackly Render Worker v6 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
 
 @app.on_event("shutdown")
 async def _on_shutdown():
@@ -581,7 +581,7 @@ async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_accoun
 async def health():
     ram_mb = _get_container_ram_mb()
     logger.info("[HEALTH] OK | ram=%.1fMB/512MB captures_ok=%s captures_err=%s active_min=%.2f warm=%s", ram_mb, _STATS["captures_ok"], _STATS["captures_err"], _STATS["total_active_ms"] / 60000.0, bool(_PW_STATE.get("browser") and _PW_STATE["browser"].is_connected()))
-    return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512, "version": "v5"})
+    return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512, "version": "v6"})
 
 
 @app.get("/api/logs")
@@ -607,6 +607,8 @@ async def api_worker_logs_clear(authorization: Optional[str] = Header(default=No
 
 @app.get("/logs.txt", response_class=PlainTextResponse)
 async def download_worker_logs_txt():
+    if not WORKER_LOGS_ENABLED:
+        return PlainTextResponse("", status_code=200)
     text = "\n".join(_LOG_RING) + "\n"
     return PlainTextResponse(
         content=text,
@@ -616,6 +618,8 @@ async def download_worker_logs_txt():
 
 @app.get("/logs", response_class=HTMLResponse)
 async def worker_live_logs_page():
+    if not WORKER_LOGS_ENABLED:
+        return HTMLResponse("<!DOCTYPE html><html><body style=\"background:#fff;margin:0\"></body></html>", status_code=200)
     logo = "https://host.shortz.workers.dev/dl/e8f2dc005c24e61af710521b2343b6f5142ad0afbf16a788/92192.png"
     return HTMLResponse(
         f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>{WORKER_NAME} — Live Logs</title><link rel="icon" href="{logo}"><style>body{{margin:0;background:#0b1120;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;display:flex;flex-direction:column;height:100vh;height:100dvh}}.bar{{background:#111827;border-bottom:1px solid #1f2937;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}}.brand{{display:flex;align-items:center;gap:8px;font-family:-apple-system,sans-serif;font-weight:800;font-size:15px}}.pill{{font-family:-apple-system,sans-serif;font-size:12px;padding:3px 9px;border-radius:99px;background:#1e293b;border:1px solid #334155;color:#93c5fd}}.btns{{display:flex;gap:6px;flex-wrap:wrap;align-items:center}}button,a.btn,input{{font-family:-apple-system,sans-serif;font-size:12.5px;border-radius:7px;border:1px solid #334155;background:#1e293b;color:#f8fafc;padding:6px 11px;cursor:pointer;text-decoration:none}}a.primary{{background:#2563eb;border-color:#2563eb}}input{{width:160px;outline:none}}pre{{flex:1;margin:0;padding:14px;overflow:auto;font-size:12.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word}}</style></head><body><div class="bar"><div class="brand"><img src="{logo}" width="22" height="22" style="border-radius:50%"/>{WORKER_NAME} Live Logs <span id="ram" class="pill">RAM: --</span> <span id="cnt" style="font-size:12px;color:#94a3b8;font-weight:500"></span></div><div class="btns"><input id="flt" placeholder="Filter logs..." oninput="render()"/><button id="syncBtn" onclick="toggleSync()">⏸ Pause Sync</button><button onclick="copyLogs()">📋 Copy</button><a class="btn primary" href="/logs.txt" download="{WORKER_NAME}-logs.txt">⬇ {WORKER_NAME}-logs.txt</a></div></div><pre id="out">Loading worker logs...</pre><script>let allLines=[],syncOn=true;async function pull(){{try{{const r=await fetch('/api/logs');const d=await r.json();allLines=d.lines||[];document.getElementById('ram').textContent='RAM: '+(d.ram_mb||0)+' / '+(d.ram_limit_mb||512)+' MB · OK '+(d.captures_ok||0);render();}}catch(e){{}}}}function render(){{const q=(document.getElementById('flt').value||'').toLowerCase();const f=q?allLines.filter(l=>l.toLowerCase().includes(q)):allLines;document.getElementById('cnt').textContent='('+f.length+' lines)';const pre=document.getElementById('out');const atBot=pre.scrollHeight-pre.scrollTop-pre.clientHeight<60;pre.textContent=f.length?f.join('\n'):'No worker logs captured yet.';if(atBot)pre.scrollTop=pre.scrollHeight;}}function toggleSync(){{syncOn=!syncOn;document.getElementById('syncBtn').textContent=syncOn?'⏸ Pause Sync':'▶ Resume Sync';}}function copyLogs(){{navigator.clipboard?.writeText(document.getElementById('out').textContent);alert('Worker logs copied!');}}pull();setInterval(()=>{{if(syncOn)pull();}},2000);</script></body></html>""",
@@ -958,3 +962,19 @@ async def capture(request: Request, payload: Dict[str, Any], authorization: Opti
     if return_base64 or not screenshot_url:
         out["image_base64"] = base64.b64encode(img_bytes).decode("ascii")
     return out
+
+
+@app.post("/api/admin/logs-toggle")
+async def api_admin_logs_toggle(request: Request):
+    global WORKER_LOGS_ENABLED
+    auth_hdr = (request.headers.get("authorization") or "").strip()
+    _tok = (os.getenv("WORKER_API_TOKEN") or os.getenv("API_TOKEN") or "").strip()
+    if _tok and auth_hdr != f"Bearer {_tok}":
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    WORKER_LOGS_ENABLED = bool(body.get("enabled", True))
+    logger.info("[ADMIN-CMD] Worker /logs path set to enabled=%s", WORKER_LOGS_ENABLED)
+    return {"ok": True, "worker": WORKER_NAME, "logs_enabled": WORKER_LOGS_ENABLED}

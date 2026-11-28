@@ -111,6 +111,24 @@ logger = _RenderLoggerProxy()
 
 app = FastAPI(title="Trackly Render Browser Worker v2", docs_url=None, redoc_url=None, openapi_url=None)
 
+ALLOWED_TRACKLY_ORIGINS = {
+    u.strip().rstrip("/").lower()
+    for u in (os.getenv("TRACKLY_URL") or "").split(",")
+    if u.strip()
+}
+
+def _verify_trackly_caller(request: Request):
+    """<1ms O(1) mutual verification: checks shared WORKER_API_TOKEN + allowed TRACKLY_URL origin."""
+    _tok = (os.getenv("WORKER_API_TOKEN") or os.getenv("API_TOKEN") or "").strip()
+    auth_hdr = (request.headers.get("authorization") or "").strip()
+    if _tok and auth_hdr != f"Bearer {_tok}":
+        raise HTTPException(status_code=401, detail="Unauthorized worker token")
+    if ALLOWED_TRACKLY_ORIGINS:
+        caller_orig = (request.headers.get("x-trackly-origin") or request.headers.get("origin") or "").strip().rstrip("/").lower()
+        if caller_orig and caller_orig not in ALLOWED_TRACKLY_ORIGINS:
+            raise HTTPException(status_code=403, detail="Origin not in TRACKLY_URL allowlist")
+
+
 RENDER_WORKER_API = (os.getenv("RENDER_WORKER_API") or "").strip()
 CF_B2_WORKER_URL = (os.getenv("CF_B2_WORKER_URL") or "").strip().rstrip("/")
 CF_B2_API_TOKEN = (os.getenv("CF_B2_API_TOKEN") or "").strip()
@@ -515,7 +533,7 @@ async def _close_warm_browser():
 
 @app.on_event("startup")
 async def _on_startup():
-    logger.info("[BOOT] Trackly Render Worker v6 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
+    logger.info("[BOOT] Trackly Render Worker v7 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
 
 @app.on_event("shutdown")
 async def _on_shutdown():
@@ -581,7 +599,7 @@ async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_accoun
 async def health():
     ram_mb = _get_container_ram_mb()
     logger.info("[HEALTH] OK | ram=%.1fMB/512MB captures_ok=%s captures_err=%s active_min=%.2f warm=%s", ram_mb, _STATS["captures_ok"], _STATS["captures_err"], _STATS["total_active_ms"] / 60000.0, bool(_PW_STATE.get("browser") and _PW_STATE["browser"].is_connected()))
-    return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512, "version": "v6"})
+    return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512, "version": "v7"})
 
 
 @app.get("/api/logs")
@@ -968,9 +986,7 @@ async def capture(request: Request, payload: Dict[str, Any], authorization: Opti
 async def api_admin_logs_toggle(request: Request):
     global WORKER_LOGS_ENABLED
     auth_hdr = (request.headers.get("authorization") or "").strip()
-    _tok = (os.getenv("WORKER_API_TOKEN") or os.getenv("API_TOKEN") or "").strip()
-    if _tok and auth_hdr != f"Bearer {_tok}":
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    _verify_trackly_caller(request)
     try:
         body = await request.json()
     except Exception:

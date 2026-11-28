@@ -74,7 +74,9 @@ def _get_container_ram_mb() -> float:
 def _mask_worker_secrets(text: str) -> str:
     out = str(text or "")
     for sv in (
+        os.getenv("WORKER_API_TOKEN", ""),
         os.getenv("RENDER_WORKER_API", ""),
+        os.getenv("API_TOKEN", ""),
         os.getenv("CF_B2_API_TOKEN", ""),
     ):
         if sv and len(sv) > 5 and sv in out:
@@ -110,7 +112,8 @@ class _RenderLoggerProxy:
 logger = _RenderLoggerProxy()
 
 _SESSION_TX_BYTES = 0
-app = FastAPI(title="Trackly Render Browser Worker v2", docs_url=None, redoc_url=None, openapi_url=None)
+WORKER_LOGS_ENABLED = (os.getenv("WORKER_LOGS_ENABLED") or "true").strip().lower() not in ("0", "false", "no", "off")
+app = FastAPI(title="Trackly Render Browser Worker v1", docs_url=None, redoc_url=None, openapi_url=None)
 
 ALLOWED_TRACKLY_ORIGINS = {
     u.strip().rstrip("/").lower()
@@ -118,22 +121,48 @@ ALLOWED_TRACKLY_ORIGINS = {
     if u.strip()
 }
 
-def _verify_trackly_caller(request: Request):
-    """<1ms O(1) mutual verification: checks shared WORKER_API_TOKEN + allowed TRACKLY_URL origin."""
-    _tok = (os.getenv("WORKER_API_TOKEN") or os.getenv("API_TOKEN") or "").strip()
-    auth_hdr = (request.headers.get("authorization") or "").strip()
-    if _tok and auth_hdr != f"Bearer {_tok}":
-        raise HTTPException(status_code=401, detail="Unauthorized worker token")
-    if ALLOWED_TRACKLY_ORIGINS:
-        caller_orig = (request.headers.get("x-trackly-origin") or request.headers.get("origin") or "").strip().rstrip("/").lower()
-        if caller_orig and caller_orig not in ALLOWED_TRACKLY_ORIGINS:
-            raise HTTPException(status_code=403, detail="Origin not in TRACKLY_URL allowlist")
-
-
-RENDER_WORKER_API = (os.getenv("RENDER_WORKER_API") or "").strip()
+RENDER_WORKER_API = (
+    os.getenv("WORKER_API_TOKEN")
+    or os.getenv("RENDER_WORKER_API")
+    or os.getenv("API_TOKEN")
+    or ""
+).strip()
 CF_B2_WORKER_URL = (os.getenv("CF_B2_WORKER_URL") or "").strip().rstrip("/")
 CF_B2_API_TOKEN = (os.getenv("CF_B2_API_TOKEN") or "").strip()
-CF_B2_ACCOUNT = (os.getenv("CF_B2_ACCOUNT") or "a").strip() or "a"
+CF_B2_ACCOUNT = (os.getenv("CF_B2_ACCOUNT") or "auto").strip() or "auto"
+
+def _get_active_worker_token() -> str:
+    return (
+        os.getenv("WORKER_API_TOKEN")
+        or os.getenv("RENDER_WORKER_API")
+        or os.getenv("API_TOKEN")
+        or RENDER_WORKER_API
+        or ""
+    ).strip()
+
+def _get_allowed_origins() -> set:
+    env_val = (os.getenv("TRACKLY_URL") or "").strip()
+    if env_val:
+        return {u.strip().rstrip("/").lower() for u in env_val.split(",") if u.strip()}
+    return ALLOWED_TRACKLY_ORIGINS
+
+def _verify_trackly_caller(request: Request):
+    """<1ms O(1) mutual verification: fail-closed shared WORKER_API_TOKEN/RENDER_WORKER_API + strict TRACKLY_URL origin allowlist."""
+    expected = _get_active_worker_token()
+    if not expected:
+        logger.error("[AUTH-FAIL] WORKER_API_TOKEN / RENDER_WORKER_API not configured; rejecting (fail-closed)")
+        raise HTTPException(status_code=503, detail="Worker API token not configured")
+    raw = (request.headers.get("authorization") or "").strip()
+    token = raw[7:].strip() if raw.lower().startswith("bearer ") else raw
+    if not token or not hmac.compare_digest(token, expected):
+        logger.warning("[AUTH-FAIL] Rejected unauthorized request (bad worker token)")
+        raise HTTPException(status_code=401, detail="Unauthorized worker token")
+    allowed = _get_allowed_origins()
+    if allowed:
+        caller_orig = (request.headers.get("x-trackly-origin") or request.headers.get("origin") or "").strip().rstrip("/").lower()
+        if not caller_orig or caller_orig not in allowed:
+            logger.warning("[AUTH-FAIL] Rejected origin=%r not in TRACKLY_URL allowlist", caller_orig)
+            raise HTTPException(status_code=403, detail="Origin not in TRACKLY_URL allowlist")
 
 _BROWSER_LOCK = asyncio.Semaphore(1)
 _START_MONO = time.time()
@@ -534,7 +563,7 @@ async def _close_warm_browser():
 
 @app.on_event("startup")
 async def _on_startup():
-    logger.info("[BOOT] Trackly Render Worker v8 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
+    logger.info("[BOOT] Trackly Render Worker v1 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
 
 @app.on_event("shutdown")
 async def _on_shutdown():
@@ -600,11 +629,13 @@ async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_accoun
 async def health():
     ram_mb = _get_container_ram_mb()
     logger.info("[HEALTH] OK | ram=%.1fMB/512MB captures_ok=%s captures_err=%s active_min=%.2f warm=%s", ram_mb, _STATS["captures_ok"], _STATS["captures_err"], _STATS["total_active_ms"] / 60000.0, bool(_PW_STATE.get("browser") and _PW_STATE["browser"].is_connected()))
-    return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512, "version": "v8", "session_tx_mb": round(_SESSION_TX_BYTES / 1048576.0, 2)})
+    return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512, "version": "v1", "session_tx_mb": round(_SESSION_TX_BYTES / 1048576.0, 2)})
 
 
 @app.get("/api/logs")
-async def api_worker_logs():
+async def api_worker_logs(request: Request):
+    if not WORKER_LOGS_ENABLED:
+        raise HTTPException(status_code=403, detail="Worker logs disabled by admin")
     return {
         "worker": WORKER_NAME,
         "lines": list(_LOG_RING),
@@ -617,8 +648,8 @@ async def api_worker_logs():
 
 
 @app.post("/api/logs/clear")
-async def api_worker_logs_clear(authorization: Optional[str] = Header(default=None)):
-    _check_auth(authorization)
+async def api_worker_logs_clear(request: Request):
+    _verify_trackly_caller(request)
     _LOG_RING.clear()
     logger.info("[LOGS] Ring buffer cleared by owner")
     return {"ok": True}
@@ -647,8 +678,8 @@ async def worker_live_logs_page():
 
 
 @app.get("/api/stats")
-async def stats(authorization: Optional[str] = Header(default=None)):
-    _check_auth(authorization)
+async def stats(request: Request):
+    _verify_trackly_caller(request)
     uptime_min = round((time.time() - _START_MONO) / 60.0, 2)
     active_min = round(_STATS["total_active_ms"] / 60000.0, 2)
     return {
@@ -662,8 +693,8 @@ async def stats(authorization: Optional[str] = Header(default=None)):
 
 
 @app.post("/api/capture")
-async def capture(request: Request, payload: Dict[str, Any], authorization: Optional[str] = Header(default=None)):
-    _check_auth(authorization)
+async def capture(request: Request, payload: Dict[str, Any]):
+    _verify_trackly_caller(request)
     url = _validate_url(str(payload.get("url") or ""))
     viewport_mode = str(payload.get("viewport") or ("mobile" if payload.get("mobile", True) else "desktop")).strip().lower()
     if viewport_mode not in ("mobile", "tablet", "desktop"):
@@ -960,9 +991,20 @@ async def capture(request: Request, payload: Dict[str, Any], authorization: Opti
             raise HTTPException(status_code=502, detail=f"Capture failed: {exc}")
 
     # Upload outside _BROWSER_LOCK so next capture can start immediately!
-    screenshot_url = await _upload_to_cf_b2(img_bytes, cf_url, cf_tok, cf_acct)
+    shot_hash = hashlib.sha256(img_bytes).hexdigest()
+    prev_hash = str(payload.get("prev_hash") or "").strip().lower()
+    prev_shot_url = str(payload.get("prev_screenshot_url") or "").strip()
+    unchanged_shot = False
+    if prev_hash and prev_shot_url and prev_hash == shot_hash:
+        screenshot_url = prev_shot_url
+        unchanged_shot = True
+        _log(f"[HASH-DEDUP] Unchanged shot ({shot_hash[:12]}) — skipped CF-B2 upload (0KB tx)")
+    else:
+        screenshot_url = await _upload_to_cf_b2(img_bytes, cf_url, cf_tok, cf_acct)
+        if screenshot_url:
+            _log(f"[CF-UPLOAD] tx={len(img_bytes)/1024:.1f}KB acct={cf_acct} url={screenshot_url[:80]}")
     dur_ms = int((time.time() - t0) * 1000)
-    _log(f"[UPLOAD] cf_b2_url={screenshot_url or 'base64_fallback'} total_ms={dur_ms}")
+    _log(f"[UPLOAD] cf_b2_url={screenshot_url or 'base64_fallback'} unchanged={unchanged_shot} total_ms={dur_ms}")
     _STATS["captures_ok"] += 1
     _STATS["total_active_ms"] += dur_ms
     out: Dict[str, Any] = {
@@ -973,6 +1015,8 @@ async def capture(request: Request, payload: Dict[str, Any], authorization: Opti
         "http_status": http_status,
         "screenshot_url": screenshot_url,
         "preview_url": screenshot_url,
+        "shot_hash": shot_hash,
+        "unchanged_shot": unchanged_shot,
         "image_bytes_size": len(img_bytes),
         "text": (text or "")[:15000],
         "latency_ms": dur_ms,

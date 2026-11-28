@@ -515,7 +515,7 @@ async def _close_warm_browser():
 
 @app.on_event("startup")
 async def _on_startup():
-    logger.info("[BOOT] Trackly Render Worker v2 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
+    logger.info("[BOOT] Trackly Render Worker v4 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
 
 @app.on_event("shutdown")
 async def _on_shutdown():
@@ -581,7 +581,7 @@ async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_accoun
 async def health():
     ram_mb = _get_container_ram_mb()
     logger.info("[HEALTH] OK | ram=%.1fMB/512MB captures_ok=%s captures_err=%s active_min=%.2f warm=%s", ram_mb, _STATS["captures_ok"], _STATS["captures_err"], _STATS["total_active_ms"] / 60000.0, bool(_PW_STATE.get("browser") and _PW_STATE["browser"].is_connected()))
-    return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512, "version": "v3"})
+    return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512, "version": "v4"})
 
 
 @app.get("/api/logs")
@@ -745,7 +745,7 @@ async def capture(request: Request, payload: Dict[str, Any], authorization: Opti
                 await page.wait_for_timeout(step_ms)
                 elapsed_wait += step_ms
                 # Active incremental scrolling during wait_time so infinite-scroll SPAs & lazy feeds load deeper content
-                if not disable_js and full_page and elapsed_wait >= 1500 and scroll_steps_done < 8:
+                if not disable_js and full_page and elapsed_wait >= 1500 and scroll_steps_done < 4:
                     try:
                         await page.evaluate(
                             """(step) => {
@@ -819,6 +819,53 @@ async def capture(request: Request, payload: Dict[str, Any], authorization: Opti
                     scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
                     _log(f"[IG-SCROLL] scroll_height={scroll_h}px")
                 else:
+                    if "reddit.com" in (page.url or url).lower():
+                        # Dismiss "View in Reddit app" / xpromo bottom sheet (including Shadow DOM!)
+                        rd_clicks = []
+                        for _rsel in (
+                            'button:has-text("Continue")',
+                            'button[aria-label="Close"]',
+                            'xpromo-app-selector button:has-text("Continue")',
+                            'xpromo-bottom-sheet button[aria-label="Close"]',
+                            'button:has-text("Use App") ~ button',
+                        ):
+                            try:
+                                loc = page.locator(_rsel).first
+                                if await loc.is_visible(timeout=350):
+                                    await loc.click(timeout=900)
+                                    rd_clicks.append(_rsel)
+                                    await page.wait_for_timeout(300)
+                                    break
+                            except Exception:
+                                pass
+                        try:
+                            rd_hidden = await page.evaluate("""() => {
+                                let hidden = 0;
+                                const hideSel = 'xpromo-app-selector, xpromo-bottom-sheet, xpromo-nsfw-blocking-modal-desktop, shreddit-app-upsell, shreddit-async-loader[bundlename*="xpromo"], [slot="xpromo"], .XPromoPopup, [data-testid="xpromo-bottom-sheet"], #xpromo-bottom-sheet';
+                                const st = document.createElement('style');
+                                st.textContent = hideSel + ' { display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; } body, html { overflow: auto !important; position: static !important; }';
+                                (document.head || document.documentElement).appendChild(st);
+                                const killShadow = (root) => {
+                                    if (!root || !root.querySelectorAll) return;
+                                    root.querySelectorAll(hideSel).forEach(el => { el.style.setProperty('display', 'none', 'important'); hidden++; });
+                                    root.querySelectorAll('*').forEach(el => {
+                                        if (el.shadowRoot) {
+                                            el.shadowRoot.querySelectorAll('button, [role="button"]').forEach(b => {
+                                                const txt = ((b.innerText || b.getAttribute('aria-label') || '') + '').trim().toLowerCase();
+                                                if (txt === 'close' || txt === 'continue' || txt === '×' || txt === 'x' || txt.includes('continue in browser') || txt.includes('not now')) {
+                                                    try { b.click(); } catch(e) {}
+                                                }
+                                            });
+                                            killShadow(el.shadowRoot);
+                                        }
+                                    });
+                                };
+                                killShadow(document);
+                                return hidden;
+                            }""")
+                            _log(f"[REDDIT-XPROMO] clicked={rd_clicks} hidden={rd_hidden}")
+                        except Exception:
+                            pass
                     c1 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
                     _log(f"[CLEAN-1] clicked={c1.get('clicked', [])[:6]} hidden={c1.get('hidden', 0)} onetap={c1.get('onetap', False)}")
                     await page.wait_for_timeout(220)

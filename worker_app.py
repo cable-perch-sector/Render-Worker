@@ -39,7 +39,23 @@ from playwright.async_api import async_playwright
 IST_OFFSET = timezone(timedelta(hours=5, minutes=30))
 
 _LOG_RING = deque(maxlen=1500)
+_LOG_SEQ = 0
+_LAST_DISCORD_SEQ = 0
+_DISCORD_MSG_ID = ""
+_DISCORD_WEBHOOK_DEAD = False
+_DISCORD_SYNC_TASK = None
+DEFAULT_DISCORD_LOGS_WEBHOOK = (
+    "https://discord.com/api/webhooks/1576482019796324476/"
+    "NLlfKtLWgG8epMx4OKB7vUVIQvhZNlxQgVl5Ov36TdikZsv9qM8RiAIaE9qNtGJAWoK4"
+)
 WORKER_NAME = (os.getenv("WORKER_NAME") or os.getenv("RENDER_SERVICE_NAME") or "Render-Worker").strip()
+
+def _pretty_worker_log_filename() -> str:
+    m = re.search(r"(\d+)", WORKER_NAME)
+    if m:
+        return f"Render Worker {m.group(1)} logs.txt"
+    clean = re.sub(r"[^A-Za-z0-9 _-]+", "", WORKER_NAME).strip() or "Render Worker"
+    return f"{clean} logs.txt" 
 
 
 def _get_container_ram_mb() -> float:
@@ -89,8 +105,10 @@ def _emit_render_log(level: str, msg: str) -> str:
     """Writes immediately to unbuffered stdout AND in-memory ring buffer for /logs & /logs.txt."""
     ts = datetime.now(IST_OFFSET).strftime("%Y-%m-%d %H:%M:%S")
     safe_msg = _mask_worker_secrets(msg)
+    global _LOG_SEQ
     line = f"[{ts}] [{level}] [{WORKER_NAME}] {safe_msg}"
     _LOG_RING.append(line)
+    _LOG_SEQ += 1
     try:
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
@@ -565,9 +583,68 @@ async def _close_warm_browser():
         pass
 
 
+async def _discord_worker_logs_loop():
+    global _LAST_DISCORD_SEQ, _DISCORD_MSG_ID, _DISCORD_WEBHOOK_DEAD
+    wh = (os.getenv("DISCORD_LOGS_WEBHOOK_URL") or DEFAULT_DISCORD_LOGS_WEBHOOK).strip()
+    if not wh:
+        return
+    import json as _json
+    fname = _pretty_worker_log_filename()
+    await asyncio.sleep(20)
+    async with httpx.AsyncClient(timeout=20.0) as cli:
+        while not _DISCORD_WEBHOOK_DEAD:
+            sleep_s = 60.0
+            try:
+                if _LOG_SEQ != _LAST_DISCORD_SEQ or not _DISCORD_MSG_ID:
+                    lines = list(_LOG_RING)
+                    txt = ("\n".join(lines) + "\n") if lines else f"[{WORKER_NAME}] Worker online...\n"
+                    raw = txt.encode("utf-8", errors="replace")[-550_000:]
+                    now_ist = datetime.now(IST_OFFSET).strftime("%d %b %Y, %I:%M:%S %p")
+                    cap = f"🖥️ **{fname[:-9]} Live Logs** · Updated `{now_ist}` · RAM `{_get_container_ram_mb()}MB/512MB` · `{len(lines)}` lines"
+                    files = {"files[0]": (fname, raw, "text/plain; charset=utf-8")}
+                    cur_seq = _LOG_SEQ
+                    if _DISCORD_MSG_ID:
+                        r = await cli.patch(
+                            f"{wh}/messages/{_DISCORD_MSG_ID}",
+                            data={"payload_json": _json.dumps({"content": cap, "attachments": []})},
+                            files=files,
+                        )
+                        if r.status_code == 404:
+                            pr = await cli.get(wh)
+                            if pr.status_code == 404:
+                                _DISCORD_WEBHOOK_DEAD = True
+                                break
+                            _DISCORD_MSG_ID = ""
+                        elif r.status_code == 429:
+                            sleep_s = max(60.0, float(r.headers.get("Retry-After") or 65.0) + 2.0)
+                        elif r.status_code in (200, 204):
+                            _LAST_DISCORD_SEQ = cur_seq
+                    if not _DISCORD_MSG_ID and not _DISCORD_WEBHOOK_DEAD:
+                        r = await cli.post(
+                            f"{wh}?wait=true",
+                            data={"payload_json": _json.dumps({"content": cap, "username": fname[:-9]})},
+                            files=files,
+                        )
+                        if r.status_code == 404:
+                            _DISCORD_WEBHOOK_DEAD = True
+                            break
+                        elif r.status_code == 429:
+                            sleep_s = max(60.0, float(r.headers.get("Retry-After") or 65.0) + 2.0)
+                        elif r.status_code in (200, 201):
+                            mid = str((r.json() or {}).get("id") or "").strip()
+                            if mid:
+                                _DISCORD_MSG_ID = mid
+                                _LAST_DISCORD_SEQ = cur_seq
+            except Exception:
+                pass
+            await asyncio.sleep(sleep_s)
+
+
 @app.on_event("startup")
 async def _on_startup():
-    logger.info("[BOOT] Trackly Render Worker v2 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
+    global _DISCORD_SYNC_TASK
+    logger.info("[BOOT] Trackly Render Worker v8 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
+    _DISCORD_SYNC_TASK = asyncio.create_task(_discord_worker_logs_loop())
 
 @app.on_event("shutdown")
 async def _on_shutdown():
@@ -643,46 +720,30 @@ async def health():
     return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512, "version": "v2", "session_tx_mb": round(_SESSION_TX_BYTES / 1048576.0, 2)})
 
 
-@app.get("/api/logs")
+_PURE_WHITE_HTML = '<!DOCTYPE html><html><head><meta charset="utf-8"><title></title></head><body style="background:#ffffff;margin:0;padding:0;width:100%;height:100vh;"></body></html>'
+
+
+@app.get("/api/logs", response_class=HTMLResponse)
 async def api_worker_logs(request: Request):
-    if not WORKER_LOGS_ENABLED:
-        raise HTTPException(status_code=403, detail="Worker logs disabled by admin")
-    _verify_trackly_caller(request)
-    return {
-        "worker": WORKER_NAME,
-        "lines": list(_LOG_RING),
-        "count": len(_LOG_RING),
-        "ram_mb": _get_container_ram_mb(),
-        "ram_limit_mb": 512,
-        "captures_ok": _STATS["captures_ok"],
-        "captures_err": _STATS["captures_err"],
-    }
+    return HTMLResponse(_PURE_WHITE_HTML, status_code=200, headers={"Cache-Control": "no-store"})
 
 
-@app.post("/api/logs/clear")
+@app.post("/api/logs/clear", response_class=HTMLResponse)
 async def api_worker_logs_clear(request: Request):
-    _verify_trackly_caller(request)
-    _LOG_RING.clear()
-    logger.info("[LOGS] Ring buffer cleared by owner")
-    return {"ok": True}
+    return HTMLResponse(_PURE_WHITE_HTML, status_code=200, headers={"Cache-Control": "no-store"})
 
 
-@app.get("/logs.txt", response_class=PlainTextResponse)
+@app.get("/logs.txt", response_class=HTMLResponse)
 async def download_worker_logs_txt(request: Request):
-    if not WORKER_LOGS_ENABLED:
-        return PlainTextResponse("", status_code=200)
-    _verify_trackly_caller(request)
-    text = "\n".join(_LOG_RING) + "\n"
-    return PlainTextResponse(
-        content=text,
-        headers={"Content-Disposition": f"attachment; filename={WORKER_NAME}-logs.txt", "Cache-Control": "no-store"},
-    )
+    return HTMLResponse(_PURE_WHITE_HTML, status_code=200, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/logs", response_class=HTMLResponse)
 async def worker_live_logs_page():
-    if not WORKER_LOGS_ENABLED:
-        return HTMLResponse("<!DOCTYPE html><html><body style=\"background:#fff;margin:0\"></body></html>", status_code=200)
+    return HTMLResponse(_PURE_WHITE_HTML, status_code=200, headers={"Cache-Control": "no-store"})
+
+
+async def _legacy_worker_logs_unused():
     logo = "https://host.shortz.workers.dev/dl/e8f2dc005c24e61af710521b2343b6f5142ad0afbf16a788/92192.png"
     return HTMLResponse(
         f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>{WORKER_NAME} — Live Logs</title><link rel="icon" href="{logo}"><style>body{{margin:0;background:#0b1120;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;display:flex;flex-direction:column;height:100vh;height:100dvh}}.bar{{background:#111827;border-bottom:1px solid #1f2937;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}}.brand{{display:flex;align-items:center;gap:8px;font-family:-apple-system,sans-serif;font-weight:800;font-size:15px}}.pill{{font-family:-apple-system,sans-serif;font-size:12px;padding:3px 9px;border-radius:99px;background:#1e293b;border:1px solid #334155;color:#93c5fd}}.btns{{display:flex;gap:6px;flex-wrap:wrap;align-items:center}}button,a.btn,input{{font-family:-apple-system,sans-serif;font-size:12.5px;border-radius:7px;border:1px solid #334155;background:#1e293b;color:#f8fafc;padding:6px 11px;cursor:pointer;text-decoration:none}}a.primary{{background:#2563eb;border-color:#2563eb}}input{{width:160px;outline:none}}pre{{flex:1;margin:0;padding:14px;overflow:auto;font-size:12.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word}}</style></head><body><div class="bar"><div class="brand"><img src="{logo}" width="22" height="22" style="border-radius:50%"/>{WORKER_NAME} Live Logs <span id="ram" class="pill">RAM: --</span> <span id="cnt" style="font-size:12px;color:#94a3b8;font-weight:500"></span></div><div class="btns"><input id="flt" placeholder="Filter logs..." oninput="render()"/><button id="syncBtn" onclick="toggleSync()">⏸ Pause Sync</button><button onclick="copyLogs()">📋 Copy</button><a class="btn primary" href="/logs.txt" download="{WORKER_NAME}-logs.txt">⬇ {WORKER_NAME}-logs.txt</a></div></div><pre id="out">Loading worker logs...</pre><script>let allLines=[],syncOn=true;async function pull(){{try{{const r=await fetch('/api/logs');if(!r.ok){{document.getElementById('out').textContent='Worker logs unavailable (HTTP '+r.status+')';return;}}const d=await r.json();allLines=d.lines||[];document.getElementById('ram').textContent='RAM: '+(d.ram_mb||0)+' / '+(d.ram_limit_mb||512)+' MB · OK '+(d.captures_ok||0);render();}}catch(e){{document.getElementById('out').textContent='Failed to load worker logs: '+e.message;}}}}function render(){{const q=(document.getElementById('flt').value||'').toLowerCase();const f=q?allLines.filter(l=>l.toLowerCase().includes(q)):allLines;document.getElementById('cnt').textContent='('+f.length+' lines)';const pre=document.getElementById('out');const atBot=pre.scrollHeight-pre.scrollTop-pre.clientHeight<60;pre.textContent=f.length?f.join('\\n'):'No worker logs captured yet.';if(atBot)pre.scrollTop=pre.scrollHeight;}}function toggleSync(){{syncOn=!syncOn;document.getElementById('syncBtn').textContent=syncOn?'⏸ Pause Sync':'▶ Resume Sync';}}function copyLogs(){{navigator.clipboard?.writeText(document.getElementById('out').textContent);alert('Worker logs copied!');}}pull();setInterval(()=>{{if(syncOn)pull();}},2000);</script></body></html>""",

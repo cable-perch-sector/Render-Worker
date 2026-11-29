@@ -1171,7 +1171,7 @@ async def api_admin_discord_webhook(request: Request):
         body = await request.json()
     except Exception:
         body = {}
-    new_u = str(body.get("url") or "").strip()
+    new_u = str(body.get("webhook_url") or body.get("url") or "").strip()
     if new_u != _DISCORD_WEBHOOK_URL:
         _DISCORD_MSG_ID = ""
         _DISCORD_WEBHOOK_DEAD = False

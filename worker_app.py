@@ -112,7 +112,7 @@ class _RenderLoggerProxy:
 logger = _RenderLoggerProxy()
 
 _SESSION_TX_BYTES = 0
-WORKER_LOGS_ENABLED = (os.getenv("WORKER_LOGS_ENABLED") or "true").strip().lower() not in ("0", "false", "no", "off")
+WORKER_LOGS_ENABLED = (os.getenv("WORKER_LOGS_ENABLED") or "false").strip().lower() in ("1", "true", "yes", "on")
 app = FastAPI(title="Trackly Render Browser Worker v1", docs_url=None, redoc_url=None, openapi_url=None)
 
 ALLOWED_TRACKLY_ORIGINS = {
@@ -183,7 +183,7 @@ def _get_http_client() -> httpx.AsyncClient:
         _HTTP_CLIENT = httpx.AsyncClient(timeout=22.0, limits=httpx.Limits(max_connections=10, max_keepalive_connections=5))
     return _HTTP_CLIENT
 _MAX_USES_PER_BROWSER = 6
-_RAM_RECYCLE_MB = float(os.getenv("RAM_RECYCLE_MB") or "260")
+_RAM_RECYCLE_MB = float(os.getenv("RAM_RECYCLE_MB") or "230")
 
 LOW_MEM_CHROMIUM_ARGS = [
     "--no-sandbox",
@@ -247,7 +247,9 @@ CLEAN_OVERLAYS_AND_QR_JS = r"""
     const dismissTexts = new Set([
       'not now', 'maybe later', 'no thanks', 'skip', 'dismiss', 'close', 'cancel',
       'continue in browser', 'continue on web', 'stay on web', 'use web', 'continue',
-      'reject all', 'accept all', 'allow all cookies', 'accept cookies', 'i agree', 'got it',
+      'reject all', 'accept all', 'allow all cookies', 'accept cookies', 'decline optional cookies',
+      'only allow essential cookies', 'essential cookies only', 'i agree', 'got it',
+      'block', 'deny', 'never', "don't allow", 'do not allow', 'no, thanks',
       "yes, i'm over 18", 'yes, i am over 18', 'continue to site', 'remind me later'
     ]);
     document.querySelectorAll('button, [role="button"], a').forEach(el => {
@@ -298,7 +300,7 @@ CLEAN_OVERLAYS_AND_QR_JS = r"""
     });
 
     // 3. Hide leftover Social App-Nag, Save-Login-Info, Notifications, Cookie, QR & Adblock modals/overlays
-    const overlayRe = /(save\s*your\s*login\s*info|turn\s*on\s*notifications|open\s*(in\s*)?(the\s*)?(instagram|facebook|reddit|youtube|tiktok|x|twitter)?\s*app|get\s*the\s*app|use\s*the\s*app|see\s*reddit\s*in|qr[-_ ]?code|scan\s*qr|join\s*telegram|t\.me\/|cookie[-_ ]?(banner|consent|notice)|onetrust|fc-consent|adblock|disable\s*adblock|popup[-_ ]?overlay|modal[-_ ]?backdrop)/i;
+    const overlayRe = /(save\s*your\s*login\s*info|turn\s*on\s*notifications|allow\s*location|save\s*location|know\s*your\s*location|use\s*your\s*location|share\s*your\s*location|location\s*permission|open\s*(in\s*)?(the\s*)?(instagram|facebook|reddit|youtube|tiktok|x|twitter)?\s*app|get\s*the\s*app|use\s*the\s*app|see\s*reddit\s*in|qr[-_ ]?code|scan\s*qr|join\s*telegram|t\.me\/|cookie[-_ ]?(banner|consent|notice)|onetrust|fc-consent|adblock|disable\s*adblock|popup[-_ ]?overlay|modal[-_ ]?backdrop)/i;
     const vw = window.innerWidth || 390;
     const vh = window.innerHeight || 844;
     document.querySelectorAll('div, section, aside, dialog, [role="dialog"], [aria-modal="true"]').forEach(el => {
@@ -411,7 +413,7 @@ def _is_private_ip(ip_str: str) -> bool:
         return True
 
 
-def _validate_url(url: str) -> str:
+async def _validate_url(url: str) -> str:
     u = (url or "").strip()
     if not u.startswith(("http://", "https://")) or len(u) > 2048:
         raise HTTPException(status_code=400, detail="Only valid http/https URLs allowed")
@@ -425,7 +427,9 @@ def _validate_url(url: str) -> str:
             raise HTTPException(status_code=400, detail="Private/reserved IP blocked")
     except ValueError:
         try:
-            for info in socket.getaddrinfo(host, None):
+            loop = asyncio.get_running_loop()
+            infos = await asyncio.wait_for(loop.getaddrinfo(host, None), timeout=4.0)
+            for info in infos:
                 if _is_private_ip(info[4][0]):
                     raise HTTPException(status_code=400, detail="Hostname resolves to private IP")
         except HTTPException:
@@ -567,8 +571,15 @@ async def _on_startup():
 
 @app.on_event("shutdown")
 async def _on_shutdown():
-    logger.info("[SHUTDOWN] Closing warm Chromium browser cleanly...")
+    global _HTTP_CLIENT
+    logger.info("[SHUTDOWN] Closing warm Chromium browser & HTTP client cleanly...")
     await _close_warm_browser()
+    try:
+        if _HTTP_CLIENT is not None and not _HTTP_CLIENT.is_closed:
+            await _HTTP_CLIENT.aclose()
+            _HTTP_CLIENT = None
+    except Exception:
+        pass
 
 
 async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_account: str = "") -> str:
@@ -636,6 +647,7 @@ async def health():
 async def api_worker_logs(request: Request):
     if not WORKER_LOGS_ENABLED:
         raise HTTPException(status_code=403, detail="Worker logs disabled by admin")
+    _verify_trackly_caller(request)
     return {
         "worker": WORKER_NAME,
         "lines": list(_LOG_RING),
@@ -656,9 +668,10 @@ async def api_worker_logs_clear(request: Request):
 
 
 @app.get("/logs.txt", response_class=PlainTextResponse)
-async def download_worker_logs_txt():
+async def download_worker_logs_txt(request: Request):
     if not WORKER_LOGS_ENABLED:
         return PlainTextResponse("", status_code=200)
+    _verify_trackly_caller(request)
     text = "\n".join(_LOG_RING) + "\n"
     return PlainTextResponse(
         content=text,
@@ -697,7 +710,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
     _verify_trackly_caller(request)
     _req_orig = (request.headers.get("x-trackly-origin") or request.headers.get("origin") or "direct").strip()
     logger.info("[REQ-IN] /api/capture origin=%s url=%s vp=%s full=%s cf_acct=%s ram=%.1fMB", _req_orig, str(payload.get("url") or "")[:90], payload.get("viewport", "mobile"), bool(payload.get("full_page", True)), payload.get("cf_b2_account") or CF_B2_ACCOUNT, _get_container_ram_mb())
-    url = _validate_url(str(payload.get("url") or ""))
+    url = await _validate_url(str(payload.get("url") or ""))
     viewport_mode = str(payload.get("viewport") or ("mobile" if payload.get("mobile", True) else "desktop")).strip().lower()
     if viewport_mode not in ("mobile", "tablet", "desktop"):
         viewport_mode = "mobile"
@@ -790,27 +803,29 @@ async def capture(request: Request, payload: Dict[str, Any]):
             _log(f"[GOTO] status={resp.status if resp else 0} landed={page.url}")
 
             elapsed_wait = 0
-            step_ms = 1000
+            step_ms = 850
             user_wait_ms = max(0, min(int(wait_ms or 0), 20000))
-            min_wait = max(2000 if is_spa else 550, min(user_wait_ms, 15000))
-            max_wait = max(user_wait_ms, 9500) if is_spa else max(user_wait_ms, 1200)
+            min_wait = max(2200 if is_spa else 550, min(user_wait_ms, 15000))
+            max_wait = max(user_wait_ms, 12500) if is_spa else max(user_wait_ms, 1200)
+            target_scroll_steps = max(4, min(20, int(payload.get("scroll_pages") or (12 if is_spa else 4))))
+            spa_max_height = 14000
             ready_len = 0
             splash_visible = False
             scroll_steps_done = 0
             while elapsed_wait < max_wait:
                 await page.wait_for_timeout(step_ms)
                 elapsed_wait += step_ms
-                # Active incremental scrolling during wait_time so infinite-scroll SPAs & lazy feeds load deeper content
-                if not disable_js and full_page and elapsed_wait >= 1500 and scroll_steps_done < 4:
+                # Active incremental scrolling so infinite-scroll SPAs & social feeds load 10-15+ pages cleanly
+                if not disable_js and full_page and elapsed_wait >= 1200 and scroll_steps_done < target_scroll_steps:
                     try:
                         await page.evaluate(
-                            """(step) => {
+                            """([step, capH]) => {
                                 const vh = window.innerHeight || 800;
-                                const maxY = Math.min(Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0), 12000);
-                                const targetY = Math.min(maxY, (step + 1) * Math.round(vh * 0.85));
+                                const maxY = Math.min(Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0), capH);
+                                const targetY = Math.min(maxY, (step + 1) * Math.round(vh * 0.92));
                                 window.scrollTo(0, targetY);
                             }""",
-                            scroll_steps_done,
+                            [scroll_steps_done, spa_max_height if is_spa else 24000],
                         )
                         scroll_steps_done += 1
                     except Exception:
@@ -848,12 +863,16 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     for _attempt in range(3):
                         clicked_this_round = False
                         for _sel in (
+                            'button:has-text("Decline optional cookies")',
+                            'button:has-text("Allow all cookies")',
+                            'button:has-text("Only allow essential cookies")',
                             'button:has-text("Not now")',
                             '[role="button"]:has-text("Not now")',
                             'div:text-is("Not now")',
                             'span:text-is("Not now")',
                             'button:has-text("Not Now")',
                             '[role="button"]:has-text("Not Now")',
+                            'button:has-text("Continue on web")',
                             'button[aria-label="Close"]',
                             '[role="button"][aria-label="Close"]',
                             'svg[aria-label="Close"]',
@@ -887,7 +906,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
                         else:
                             break
                     _log(f"[IG-SAFE-CLEAN] native_clicked={ig_dismissed} landed={page.url}")
-                    await page.evaluate(EAGER_IMG_JS, 5500)
+                    await page.evaluate(EAGER_IMG_JS, 14000)
                     scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
                     _log(f"[IG-SCROLL] scroll_height={scroll_h}px")
                 else:
@@ -941,7 +960,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     c1 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
                     _log(f"[CLEAN-1] clicked={c1.get('clicked', [])[:6]} hidden={c1.get('hidden', 0)} onetap={c1.get('onetap', False)}")
                     await page.wait_for_timeout(220)
-                    await page.evaluate(EAGER_IMG_JS, 5500 if is_spa else 100000)
+                    await page.evaluate(EAGER_IMG_JS, 14000 if is_spa else 100000)
                     c2 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
                     scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
                     _log(f"[SCROLL+CLEAN-2] scroll_height={scroll_h}px hidden={c2.get('hidden', 0)}")
@@ -949,12 +968,12 @@ async def capture(request: Request, payload: Dict[str, Any]):
             title = (await page.title()) or ""
             text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
             doc_h_raw = int(await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 900, document.documentElement ? document.documentElement.scrollHeight : 900)") or vh)
-            eff_quality = min(quality, 52) if doc_h_raw > 8000 else min(quality, 62)
+            eff_quality = min(quality, 46) if doc_h_raw > 9500 else (min(quality, 54) if doc_h_raw > 6500 else min(quality, 64))
             shot_kwargs: Dict[str, Any] = {"type": "jpeg", "quality": eff_quality}
             if full_page:
                 shot_kwargs["full_page"] = True
-                if is_spa and doc_h_raw > 8000:
-                    shot_kwargs["clip"] = {"x": 0, "y": 0, "width": vw, "height": 8000}
+                if is_spa and doc_h_raw > 14000:
+                    shot_kwargs["clip"] = {"x": 0, "y": 0, "width": vw, "height": 14000}
             img_bytes = await page.screenshot(**shot_kwargs)
             # Anti-Splash-Screen Retry (e.g. 7.5KB Instagram "from Meta" splash screen)
             if is_spa and len(img_bytes) < 13000:
@@ -963,7 +982,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
                 if not disable_js:
                     if not is_instagram:
                         await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
-                    await page.evaluate(EAGER_IMG_JS, 5500 if is_spa else 100000)
+                    await page.evaluate(EAGER_IMG_JS, 14000 if is_spa else 100000)
                 text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
                 img_bytes = await page.screenshot(**shot_kwargs)
             http_status = resp.status if resp else 200
@@ -976,7 +995,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
             await context.close()
             context = None
             gc.collect()
-            if is_spa or doc_h_raw > 10000 or _get_container_ram_mb() >= _RAM_RECYCLE_MB:
+            if doc_h_raw > 14000 or _get_container_ram_mb() >= _RAM_RECYCLE_MB:
                 _log(f"[RAM-GUARD] RAM {_get_container_ram_mb()}MB >= {_RAM_RECYCLE_MB}MB — recycling Chromium proactively to prevent 512MB OOM")
                 await _close_warm_browser()
                 gc.collect()

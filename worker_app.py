@@ -168,7 +168,7 @@ def _verify_trackly_caller(request: Request):
     if not expected:
         logger.error("[AUTH-FAIL] WORKER_API_TOKEN / RENDER_WORKER_API not configured; rejecting (fail-closed)")
         raise HTTPException(status_code=503, detail="Worker API token not configured")
-    raw = (request.headers.get("authorization") or "").strip()
+    raw = (request.headers.get("authorization") or request.headers.get("x-worker-token") or "").strip()
     token = raw[7:].strip() if raw.lower().startswith("bearer ") else raw
     if not token or not hmac.compare_digest(token, expected):
         logger.warning("[AUTH-FAIL] Rejected unauthorized request (bad worker token)")

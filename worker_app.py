@@ -42,12 +42,10 @@ _LOG_RING = deque(maxlen=1500)
 _LOG_SEQ = 0
 _LAST_DISCORD_SEQ = 0
 _DISCORD_MSG_ID = ""
+_DISCORD_WEBHOOK_URL = ""
+_DISCORD_LOGS_ENABLED = False
 _DISCORD_WEBHOOK_DEAD = False
 _DISCORD_SYNC_TASK = None
-DEFAULT_DISCORD_LOGS_WEBHOOK = (
-    "https://discord.com/api/webhooks/1576482019796324476/"
-    "NLlfKtLWgG8epMx4OKB7vUVIQvhZNlxQgVl5Ov36TdikZsv9qM8RiAIaE9qNtGJAWoK4"
-)
 WORKER_NAME = (os.getenv("WORKER_NAME") or os.getenv("RENDER_SERVICE_NAME") or "Render-Worker").strip()
 
 def _pretty_worker_log_filename() -> str:
@@ -176,11 +174,13 @@ def _verify_trackly_caller(request: Request):
         logger.warning("[AUTH-FAIL] Rejected unauthorized request (bad worker token)")
         raise HTTPException(status_code=401, detail="Unauthorized worker token")
     allowed = _get_allowed_origins()
-    if allowed:
-        caller_orig = (request.headers.get("x-trackly-origin") or request.headers.get("origin") or "").strip().rstrip("/").lower()
-        if not caller_orig or caller_orig not in allowed:
-            logger.warning("[AUTH-FAIL] Rejected origin=%r not in TRACKLY_URL allowlist", caller_orig)
-            raise HTTPException(status_code=403, detail="Origin not in TRACKLY_URL allowlist")
+    if not allowed:
+        logger.error("[AUTH-FAIL] TRACKLY_URL allowlist not configured; rejecting (fail-closed mutual auth)")
+        raise HTTPException(status_code=503, detail="TRACKLY_URL not configured on worker")
+    caller_orig = (request.headers.get("x-trackly-origin") or request.headers.get("origin") or "").strip().rstrip("/").lower()
+    if not caller_orig or caller_orig not in allowed:
+        logger.warning("[AUTH-FAIL] Rejected origin=%r not in TRACKLY_URL allowlist", caller_orig)
+        raise HTTPException(status_code=403, detail="Origin not in TRACKLY_URL allowlist")
 
 _BROWSER_LOCK = asyncio.Semaphore(1)
 _START_MONO = time.time()
@@ -585,15 +585,16 @@ async def _close_warm_browser():
 
 async def _discord_worker_logs_loop():
     global _LAST_DISCORD_SEQ, _DISCORD_MSG_ID, _DISCORD_WEBHOOK_DEAD
-    wh = (os.getenv("DISCORD_LOGS_WEBHOOK_URL") or DEFAULT_DISCORD_LOGS_WEBHOOK).strip()
-    if not wh:
-        return
     import json as _json
     fname = _pretty_worker_log_filename()
     await asyncio.sleep(20)
     async with httpx.AsyncClient(timeout=20.0) as cli:
-        while not _DISCORD_WEBHOOK_DEAD:
+        while True:
             sleep_s = 60.0
+            wh = (_DISCORD_WEBHOOK_URL or "").strip()
+            if not _DISCORD_LOGS_ENABLED or not wh or _DISCORD_WEBHOOK_DEAD:
+                await asyncio.sleep(30.0)
+                continue
             try:
                 if _LOG_SEQ != _LAST_DISCORD_SEQ or not _DISCORD_MSG_ID:
                     lines = list(_LOG_RING)
@@ -1109,6 +1110,26 @@ async def capture(request: Request, payload: Dict[str, Any]):
     if return_base64 or not screenshot_url:
         out["image_base64"] = base64.b64encode(img_bytes).decode("ascii")
     return out
+
+
+@app.post("/api/admin/discord-webhook")
+async def api_admin_discord_webhook(request: Request):
+    global _DISCORD_WEBHOOK_URL, _DISCORD_LOGS_ENABLED, _DISCORD_WEBHOOK_DEAD, _DISCORD_MSG_ID
+    _verify_trackly_caller(request)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    new_u = str(body.get("url") or "").strip()
+    if new_u != _DISCORD_WEBHOOK_URL:
+        _DISCORD_MSG_ID = ""
+        _DISCORD_WEBHOOK_DEAD = False
+    _DISCORD_WEBHOOK_URL = new_u
+    _DISCORD_LOGS_ENABLED = bool(body.get("enabled", False) and new_u)
+    if _DISCORD_LOGS_ENABLED:
+        _DISCORD_WEBHOOK_DEAD = False
+    logger.info("[ADMIN-CMD] Discord logs webhook updated | enabled=%s configured=%s", _DISCORD_LOGS_ENABLED, bool(new_u))
+    return {"ok": True, "worker": WORKER_NAME, "enabled": _DISCORD_LOGS_ENABLED, "configured": bool(new_u)}
 
 
 @app.post("/api/admin/logs-toggle")

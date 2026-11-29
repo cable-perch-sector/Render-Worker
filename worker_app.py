@@ -192,7 +192,7 @@ _STATS: Dict[str, Any] = {
 }
 
 # Warm persistent Playwright/Browser handle (recycled every 25 captures to keep RAM < 280MB)
-_PW_STATE: Dict[str, Any] = {"pw": None, "browser": None, "uses": 0}
+_PW_STATE: Dict[str, Any] = {"pw": None, "browser": None, "uses": 0, "last_used_ts": 0.0}
 _HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 
 def _get_http_client() -> httpx.AsyncClient:
@@ -200,8 +200,32 @@ def _get_http_client() -> httpx.AsyncClient:
     if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
         _HTTP_CLIENT = httpx.AsyncClient(timeout=22.0, limits=httpx.Limits(max_connections=10, max_keepalive_connections=5))
     return _HTTP_CLIENT
-_MAX_USES_PER_BROWSER = 6
-_RAM_RECYCLE_MB = float(os.getenv("RAM_RECYCLE_MB") or "230")
+
+_MAX_USES_PER_BROWSER = int(os.getenv("MAX_USES_PER_BROWSER") or "2")
+_RAM_RECYCLE_MB = float(os.getenv("RAM_RECYCLE_MB") or "220")
+_IDLE_CLOSE_SECONDS = float(os.getenv("BROWSER_IDLE_CLOSE_SECONDS") or "35")
+
+
+def _get_total_tree_rss_mb() -> float:
+    """Sums RSS memory (MB) across Python + Playwright Node + all Chromium child processes on Linux (Render 512MB Guard)."""
+    total_kb = 0
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/status", "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        if line.startswith("VmRSS:"):
+                            parts = line.split()
+                            if len(parts) >= 2 and parts[1].isdigit():
+                                total_kb += int(parts[1])
+                            break
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return round(total_kb / 1024.0, 1)
 
 LOW_MEM_CHROMIUM_ARGS = [
     "--no-sandbox",
@@ -219,7 +243,8 @@ LOW_MEM_CHROMIUM_ARGS = [
     "--mute-audio",
     "--no-first-run",
     "--renderer-process-limit=1",
-    "--js-flags=--max-old-space-size=112",
+    "--js-flags=--max-old-space-size=96",
+    "--disable-gpu-shader-disk-cache",
     "--disable-site-isolation-trials",
     "--disable-features=IsolateOrigins,site-per-process,Translate,BackForwardCache,MediaRouter",
     "--disk-cache-size=1",
@@ -546,22 +571,25 @@ def _build_playwright_cookies(url: str, cookie_objects: Any, cookie_str: str) ->
 
 
 async def _get_warm_browser():
-    """Returns a warm persistent Chromium browser, recycling cleanly every 25 captures to avoid OOM."""
+    """Returns a low-RAM Chromium browser, recycling every 2 captures OR whenever container RSS >= 220MB to prevent Render 512MB OOM."""
+    rss_mb = _get_total_tree_rss_mb()
     br = _PW_STATE.get("browser")
     if br is not None:
-        if _PW_STATE.get("uses", 0) >= _MAX_USES_PER_BROWSER or not br.is_connected():
-            logger.info("[BROWSER] Recycling warm Chromium (uses=%s/%s connected=%s)", _PW_STATE.get("uses", 0), _MAX_USES_PER_BROWSER, br.is_connected())
+        if _PW_STATE.get("uses", 0) >= _MAX_USES_PER_BROWSER or rss_mb >= _RAM_RECYCLE_MB or not br.is_connected():
+            logger.info("[BROWSER-OOM-GUARD] Recycling Chromium (uses=%s/%s rss=%.1fMB/%.0fMB connected=%s)", _PW_STATE.get("uses", 0), _MAX_USES_PER_BROWSER, rss_mb, _RAM_RECYCLE_MB, br.is_connected())
             await _close_warm_browser()
         else:
             _PW_STATE["uses"] = _PW_STATE.get("uses", 0) + 1
-            logger.info("[BROWSER] Reusing warm Chromium (use #%s/%s)", _PW_STATE["uses"], _MAX_USES_PER_BROWSER)
+            _PW_STATE["last_used_ts"] = time.time()
+            logger.info("[BROWSER] Reusing warm Chromium (use #%s/%s rss=%.1fMB)", _PW_STATE["uses"], _MAX_USES_PER_BROWSER, rss_mb)
             return br
-    logger.info("[BROWSER] Launching fresh Chromium instance...")
+    logger.info("[BROWSER] Launching fresh low-RAM Chromium (rss=%.1fMB)...", rss_mb)
     pw = await async_playwright().start()
     br = await pw.chromium.launch(headless=True, args=LOW_MEM_CHROMIUM_ARGS)
     _PW_STATE["pw"] = pw
     _PW_STATE["browser"] = br
     _PW_STATE["uses"] = 1
+    _PW_STATE["last_used_ts"] = time.time()
     return br
 
 
@@ -571,6 +599,7 @@ async def _close_warm_browser():
     _PW_STATE["browser"] = None
     _PW_STATE["pw"] = None
     _PW_STATE["uses"] = 0
+    _PW_STATE["last_used_ts"] = 0.0
     try:
         if br is not None:
             await br.close()
@@ -581,6 +610,27 @@ async def _close_warm_browser():
             await pw.stop()
     except Exception:
         pass
+    gc.collect()
+
+
+async def _idle_browser_reaper_loop():
+    """Closes idle Chromium after 35s of inactivity OR high RSS so Render 512MB Free Tier never OOMs."""
+    while True:
+        await asyncio.sleep(15.0)
+        try:
+            if _PW_STATE.get("browser") is None:
+                continue
+            if _BROWSER_LOCK.locked():
+                continue
+            idle_s = time.time() - float(_PW_STATE.get("last_used_ts") or 0.0)
+            rss_mb = _get_total_tree_rss_mb()
+            if idle_s >= _IDLE_CLOSE_SECONDS or rss_mb >= _RAM_RECYCLE_MB:
+                async with _BROWSER_LOCK:
+                    if _PW_STATE.get("browser") is not None:
+                        logger.info("[BROWSER-REAPER] Auto-closing idle/heavy Chromium (idle=%.0fs rss=%.1fMB)", idle_s, rss_mb)
+                        await _close_warm_browser()
+        except Exception:
+            pass
 
 
 async def _discord_worker_logs_loop():
@@ -644,8 +694,9 @@ async def _discord_worker_logs_loop():
 @app.on_event("startup")
 async def _on_startup():
     global _DISCORD_SYNC_TASK
-    logger.info("[BOOT] Trackly Render Worker v8 LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER)
+    logger.info("[BOOT] Trackly Render Worker v10 Ultra-Low-RAM LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s | ram_guard=%.0fMB | idle_close=%.0fs", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER, _RAM_RECYCLE_MB, _IDLE_CLOSE_SECONDS)
     _DISCORD_SYNC_TASK = asyncio.create_task(_discord_worker_logs_loop())
+    asyncio.create_task(_idle_browser_reaper_loop())
 
 @app.on_event("shutdown")
 async def _on_shutdown():

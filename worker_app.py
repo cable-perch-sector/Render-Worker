@@ -640,7 +640,7 @@ async def _discord_worker_logs_loop():
     await asyncio.sleep(20)
     async with httpx.AsyncClient(timeout=20.0) as cli:
         while True:
-            sleep_s = 60.0
+            sleep_s = 120.0
             wh = (_DISCORD_WEBHOOK_URL or "").strip()
             if not _DISCORD_LOGS_ENABLED or not wh or _DISCORD_WEBHOOK_DEAD:
                 await asyncio.sleep(30.0)
@@ -667,7 +667,7 @@ async def _discord_worker_logs_loop():
                                 break
                             _DISCORD_MSG_ID = ""
                         elif r.status_code == 429:
-                            sleep_s = max(60.0, float(r.headers.get("Retry-After") or 65.0) + 2.0)
+                            sleep_s = max(120.0, float(r.headers.get("Retry-After") or 125.0) + 2.0)
                         elif r.status_code in (200, 204):
                             _LAST_DISCORD_SEQ = cur_seq
                     if not _DISCORD_MSG_ID and not _DISCORD_WEBHOOK_DEAD:
@@ -680,7 +680,7 @@ async def _discord_worker_logs_loop():
                             _DISCORD_WEBHOOK_DEAD = True
                             break
                         elif r.status_code == 429:
-                            sleep_s = max(60.0, float(r.headers.get("Retry-After") or 65.0) + 2.0)
+                            sleep_s = max(120.0, float(r.headers.get("Retry-After") or 125.0) + 2.0)
                         elif r.status_code in (200, 201):
                             mid = str((r.json() or {}).get("id") or "").strip()
                             if mid:
@@ -796,7 +796,7 @@ async def worker_live_logs_page():
 
 
 async def _legacy_worker_logs_unused():
-    logo = "https://host.shortz.workers.dev/dl/e8f2dc005c24e61af710521b2343b6f5142ad0afbf16a788/92192.png"
+    logo = (os.getenv("BRAND_LOGO_URL") or "https://host.shortz.workers.dev/dl/e8f2dc005c24e61af710521b2343b6f5142ad0afbf16a788/92192.png").strip()
     return HTMLResponse(
         f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>{WORKER_NAME} — Live Logs</title><link rel="icon" href="{logo}"><style>body{{margin:0;background:#0b1120;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;display:flex;flex-direction:column;height:100vh;height:100dvh}}.bar{{background:#111827;border-bottom:1px solid #1f2937;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}}.brand{{display:flex;align-items:center;gap:8px;font-family:-apple-system,sans-serif;font-weight:800;font-size:15px}}.pill{{font-family:-apple-system,sans-serif;font-size:12px;padding:3px 9px;border-radius:99px;background:#1e293b;border:1px solid #334155;color:#93c5fd}}.btns{{display:flex;gap:6px;flex-wrap:wrap;align-items:center}}button,a.btn,input{{font-family:-apple-system,sans-serif;font-size:12.5px;border-radius:7px;border:1px solid #334155;background:#1e293b;color:#f8fafc;padding:6px 11px;cursor:pointer;text-decoration:none}}a.primary{{background:#2563eb;border-color:#2563eb}}input{{width:160px;outline:none}}pre{{flex:1;margin:0;padding:14px;overflow:auto;font-size:12.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word}}</style></head><body><div class="bar"><div class="brand"><img src="{logo}" width="22" height="22" style="border-radius:50%"/>{WORKER_NAME} Live Logs <span id="ram" class="pill">RAM: --</span> <span id="cnt" style="font-size:12px;color:#94a3b8;font-weight:500"></span></div><div class="btns"><input id="flt" placeholder="Filter logs..." oninput="render()"/><button id="syncBtn" onclick="toggleSync()">⏸ Pause Sync</button><button onclick="copyLogs()">📋 Copy</button><a class="btn primary" href="/logs.txt" download="{WORKER_NAME}-logs.txt">⬇ {WORKER_NAME}-logs.txt</a></div></div><pre id="out">Loading worker logs...</pre><script>let allLines=[],syncOn=true;async function pull(){{try{{const r=await fetch('/api/logs');if(!r.ok){{document.getElementById('out').textContent='Worker logs unavailable (HTTP '+r.status+')';return;}}const d=await r.json();allLines=d.lines||[];document.getElementById('ram').textContent='RAM: '+(d.ram_mb||0)+' / '+(d.ram_limit_mb||512)+' MB · OK '+(d.captures_ok||0);render();}}catch(e){{document.getElementById('out').textContent='Failed to load worker logs: '+e.message;}}}}function render(){{const q=(document.getElementById('flt').value||'').toLowerCase();const f=q?allLines.filter(l=>l.toLowerCase().includes(q)):allLines;document.getElementById('cnt').textContent='('+f.length+' lines)';const pre=document.getElementById('out');const atBot=pre.scrollHeight-pre.scrollTop-pre.clientHeight<60;pre.textContent=f.length?f.join('\\n'):'No worker logs captured yet.';if(atBot)pre.scrollTop=pre.scrollHeight;}}function toggleSync(){{syncOn=!syncOn;document.getElementById('syncBtn').textContent=syncOn?'⏸ Pause Sync':'▶ Resume Sync';}}function copyLogs(){{navigator.clipboard?.writeText(document.getElementById('out').textContent);alert('Worker logs copied!');}}pull();setInterval(()=>{{if(syncOn)pull();}},2000);</script></body></html>""",
         headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow, noarchive"},

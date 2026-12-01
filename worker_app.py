@@ -42,10 +42,20 @@ _LOG_RING = deque(maxlen=1500)
 _LOG_SEQ = 0
 _LAST_DISCORD_SEQ = 0
 _DISCORD_MSG_ID = ""
-_DISCORD_WEBHOOK_URL = ""
-_DISCORD_LOGS_ENABLED = False
+_DISCORD_WEBHOOK_URL = (os.getenv("DISCORD_LOGS_WEBHOOK_URL") or "").strip()
+_DISCORD_LOGS_ENABLED = bool(
+    _DISCORD_WEBHOOK_URL
+    and str(os.getenv("DISCORD_LOGS_ENABLED", "1")).strip().lower() not in ("0", "false", "no", "off")
+)
 _DISCORD_WEBHOOK_DEAD = False
+_DISCORD_CONSECUTIVE_404 = 0
 _DISCORD_SYNC_TASK = None
+_DISCORD_WAKE_EVENT: Optional[asyncio.Event] = None
+_DISCORD_PUSH_LOCK: Optional[asyncio.Lock] = None
+_DISCORD_LAST_PUSH_AT = ""
+_DISCORD_LAST_STATUS = "idle"
+_DISCORD_LAST_ERROR = ""
+_DISCORD_PUSH_COUNT = 0
 WORKER_NAME = (os.getenv("WORKER_NAME") or os.getenv("RENDER_SERVICE_NAME") or "Render-Worker").strip()
 
 def _pretty_worker_log_filename() -> str:
@@ -633,62 +643,207 @@ async def _idle_browser_reaper_loop():
             pass
 
 
-async def _discord_worker_logs_loop():
-    global _LAST_DISCORD_SEQ, _DISCORD_MSG_ID, _DISCORD_WEBHOOK_DEAD
+def _get_discord_wake_event() -> asyncio.Event:
+    global _DISCORD_WAKE_EVENT
+    if _DISCORD_WAKE_EVENT is None:
+        _DISCORD_WAKE_EVENT = asyncio.Event()
+    return _DISCORD_WAKE_EVENT
+
+
+def _get_discord_push_lock() -> asyncio.Lock:
+    global _DISCORD_PUSH_LOCK
+    if _DISCORD_PUSH_LOCK is None:
+        _DISCORD_PUSH_LOCK = asyncio.Lock()
+    return _DISCORD_PUSH_LOCK
+
+
+def _is_valid_discord_webhook(url: str) -> bool:
+    u = (url or "").strip()
+    if not u:
+        return False
+    try:
+        p = urlparse(u)
+        if p.scheme != "https":
+            return False
+        host = (p.hostname or "").lower()
+        if host not in ("discord.com", "discordapp.com", "canary.discord.com", "ptb.discord.com"):
+            return False
+        return p.path.startswith("/api/webhooks/")
+    except Exception:
+        return False
+
+
+def _apply_discord_webhook_config(webhook_url: str, enabled: bool, wake: bool = True):
+    global _DISCORD_WEBHOOK_URL, _DISCORD_LOGS_ENABLED, _DISCORD_WEBHOOK_DEAD, _DISCORD_MSG_ID, _DISCORD_CONSECUTIVE_404, _DISCORD_LAST_ERROR
+    new_u = str(webhook_url or "").strip()
+    if new_u and not _is_valid_discord_webhook(new_u):
+        logger.warning("[ADMIN-CMD] Rejected non-Discord webhook URL")
+        new_u = ""
+        enabled = False
+    changed = (new_u != _DISCORD_WEBHOOK_URL) or (bool(enabled and new_u) != _DISCORD_LOGS_ENABLED)
+    if new_u != _DISCORD_WEBHOOK_URL:
+        _DISCORD_MSG_ID = ""
+        _DISCORD_WEBHOOK_DEAD = False
+        _DISCORD_CONSECUTIVE_404 = 0
+        _DISCORD_LAST_ERROR = ""
+    _DISCORD_WEBHOOK_URL = new_u
+    _DISCORD_LOGS_ENABLED = bool(enabled and new_u)
+    if _DISCORD_LOGS_ENABLED:
+        _DISCORD_WEBHOOK_DEAD = False
+        _DISCORD_CONSECUTIVE_404 = 0
+    if wake and changed and _DISCORD_WAKE_EVENT is not None:
+        try:
+            _DISCORD_WAKE_EVENT.set()
+        except Exception:
+            pass
+    return changed
+
+
+def _get_discord_status_dict() -> Dict[str, Any]:
+    return {
+        "worker": WORKER_NAME,
+        "enabled": bool(_DISCORD_LOGS_ENABLED and _DISCORD_WEBHOOK_URL),
+        "configured": bool(_DISCORD_WEBHOOK_URL),
+        "dead": bool(_DISCORD_WEBHOOK_DEAD),
+        "message_id": _DISCORD_MSG_ID,
+        "buffered_lines": len(_LOG_RING),
+        "log_seq": _LOG_SEQ,
+        "last_pushed_seq": _LAST_DISCORD_SEQ,
+        "push_count": _DISCORD_PUSH_COUNT,
+        "last_push_at": _DISCORD_LAST_PUSH_AT,
+        "last_status": _DISCORD_LAST_STATUS,
+        "last_error": _DISCORD_LAST_ERROR,
+        "interval_seconds": 120,
+        "ram_mb": _get_container_ram_mb(),
+        "loop_running": bool(_DISCORD_SYNC_TASK is not None and not _DISCORD_SYNC_TASK.done()),
+    }
+
+
+async def _push_worker_logs_once(cli: httpx.AsyncClient, force: bool = False) -> float:
+    global _LAST_DISCORD_SEQ, _DISCORD_MSG_ID, _DISCORD_WEBHOOK_DEAD, _DISCORD_CONSECUTIVE_404
+    global _DISCORD_LAST_PUSH_AT, _DISCORD_LAST_STATUS, _DISCORD_LAST_ERROR, _DISCORD_PUSH_COUNT
     import json as _json
-    fname = _pretty_worker_log_filename()
-    await asyncio.sleep(20)
-    async with httpx.AsyncClient(timeout=20.0) as cli:
-        while True:
-            sleep_s = 120.0
-            wh = (_DISCORD_WEBHOOK_URL or "").strip()
-            if not _DISCORD_LOGS_ENABLED or not wh or _DISCORD_WEBHOOK_DEAD:
-                await asyncio.sleep(30.0)
-                continue
-            try:
-                if _LOG_SEQ != _LAST_DISCORD_SEQ or not _DISCORD_MSG_ID:
-                    lines = list(_LOG_RING)
-                    txt = ("\n".join(lines) + "\n") if lines else f"[{WORKER_NAME}] Worker online...\n"
-                    raw = txt.encode("utf-8", errors="replace")[-550_000:]
-                    now_ist = datetime.now(IST_OFFSET).strftime("%d %b %Y, %I:%M:%S %p")
-                    cap = f"🖥️ **{fname[:-9]} Live Logs** · Updated `{now_ist}` · RAM `{_get_container_ram_mb()}MB/512MB` · `{len(lines)}` lines"
-                    files = {"files[0]": (fname, raw, "text/plain; charset=utf-8")}
-                    cur_seq = _LOG_SEQ
-                    if _DISCORD_MSG_ID:
-                        r = await cli.patch(
-                            f"{wh}/messages/{_DISCORD_MSG_ID}",
-                            data={"payload_json": _json.dumps({"content": cap, "attachments": []})},
-                            files=files,
-                        )
-                        if r.status_code == 404:
-                            pr = await cli.get(wh)
-                            if pr.status_code == 404:
-                                _DISCORD_WEBHOOK_DEAD = True
-                                break
-                            _DISCORD_MSG_ID = ""
-                        elif r.status_code == 429:
-                            sleep_s = max(120.0, float(r.headers.get("Retry-After") or 125.0) + 2.0)
-                        elif r.status_code in (200, 204):
-                            _LAST_DISCORD_SEQ = cur_seq
-                    if not _DISCORD_MSG_ID and not _DISCORD_WEBHOOK_DEAD:
-                        r = await cli.post(
-                            f"{wh}?wait=true",
-                            data={"payload_json": _json.dumps({"content": cap, "username": fname[:-9]})},
-                            files=files,
-                        )
-                        if r.status_code == 404:
+
+    async with _get_discord_push_lock():
+        wh = (_DISCORD_WEBHOOK_URL or "").strip()
+        if not _DISCORD_LOGS_ENABLED or not wh:
+            _DISCORD_LAST_STATUS = "disabled"
+            return 120.0
+        if _DISCORD_WEBHOOK_DEAD and not force:
+            _DISCORD_LAST_STATUS = "webhook_404_paused"
+            return 300.0
+
+        fname = _pretty_worker_log_filename()
+        now_ist = datetime.now(IST_OFFSET).strftime("%d %b %Y, %I:%M:%S %p IST")
+        if not force and _LOG_SEQ == _LAST_DISCORD_SEQ and _DISCORD_MSG_ID:
+            _emit_render_log("INFO", f"[HEARTBEAT] Worker alive · RAM {_get_container_ram_mb()}MB/512MB · captures_ok={_STATS.get('captures_ok', 0)}")
+
+        lines = list(_LOG_RING)
+        txt = ("\n".join(lines) + "\n") if lines else f"[{now_ist}] [INFO] [{WORKER_NAME}] Worker online...\n"
+        raw = txt.encode("utf-8", errors="replace")[-550_000:]
+        cap = f"🖥️ **{fname[:-9]} Live Logs** · Updated `{now_ist}` · RAM `{_get_container_ram_mb()}MB/512MB` · `{len(lines)}` lines · Sync `Every 2m`"
+        files = {"files[0]": (fname, raw, "text/plain; charset=utf-8")}
+        cur_seq = _LOG_SEQ
+
+        try:
+            if _DISCORD_MSG_ID:
+                r = await cli.patch(
+                    f"{wh}/messages/{_DISCORD_MSG_ID}",
+                    data={"payload_json": _json.dumps({"content": cap, "attachments": []})},
+                    files=files,
+                )
+                if r.status_code in (200, 204):
+                    _LAST_DISCORD_SEQ = cur_seq
+                    _DISCORD_LAST_PUSH_AT = now_ist
+                    _DISCORD_LAST_STATUS = "ok_patched"
+                    _DISCORD_LAST_ERROR = ""
+                    _DISCORD_PUSH_COUNT += 1
+                    _DISCORD_CONSECUTIVE_404 = 0
+                    _DISCORD_WEBHOOK_DEAD = False
+                    return 120.0
+                elif r.status_code == 429:
+                    retry_s = max(60.0, float(r.headers.get("Retry-After") or 120.0) + 2.0)
+                    _DISCORD_LAST_STATUS = "rate_limited"
+                    _DISCORD_LAST_ERROR = f"HTTP 429 Retry-After={retry_s:.0f}s"
+                    return retry_s
+                elif r.status_code == 404:
+                    pr = await cli.get(wh)
+                    if pr.status_code == 404:
+                        _DISCORD_CONSECUTIVE_404 += 1
+                        _DISCORD_LAST_STATUS = "webhook_not_found"
+                        _DISCORD_LAST_ERROR = "Webhook returned HTTP 404 (invalid or deleted)"
+                        if _DISCORD_CONSECUTIVE_404 >= 3:
                             _DISCORD_WEBHOOK_DEAD = True
-                            break
-                        elif r.status_code == 429:
-                            sleep_s = max(120.0, float(r.headers.get("Retry-After") or 125.0) + 2.0)
-                        elif r.status_code in (200, 201):
-                            mid = str((r.json() or {}).get("id") or "").strip()
-                            if mid:
-                                _DISCORD_MSG_ID = mid
-                                _LAST_DISCORD_SEQ = cur_seq
+                        return 120.0
+                    _DISCORD_MSG_ID = ""
+                else:
+                    _DISCORD_LAST_STATUS = f"patch_http_{r.status_code}"
+                    _DISCORD_LAST_ERROR = f"PATCH HTTP {r.status_code}: {(r.text or '')[:140]}"
+                    if r.status_code in (400, 405):
+                        _DISCORD_MSG_ID = ""
+                    else:
+                        return 120.0
+
+            if not _DISCORD_MSG_ID:
+                r = await cli.post(
+                    f"{wh}?wait=true",
+                    data={"payload_json": _json.dumps({"content": cap, "username": fname[:-9]})},
+                    files=files,
+                )
+                if r.status_code == 404:
+                    _DISCORD_CONSECUTIVE_404 += 1
+                    _DISCORD_LAST_STATUS = "webhook_not_found"
+                    _DISCORD_LAST_ERROR = "Webhook POST returned HTTP 404 (invalid or deleted)"
+                    if _DISCORD_CONSECUTIVE_404 >= 3:
+                        _DISCORD_WEBHOOK_DEAD = True
+                    return 120.0
+                elif r.status_code == 429:
+                    retry_s = max(60.0, float(r.headers.get("Retry-After") or 120.0) + 2.0)
+                    _DISCORD_LAST_STATUS = "rate_limited"
+                    _DISCORD_LAST_ERROR = f"HTTP 429 Retry-After={retry_s:.0f}s"
+                    return retry_s
+                elif r.status_code in (200, 201):
+                    mid = str((r.json() or {}).get("id") or "").strip()
+                    if mid:
+                        _DISCORD_MSG_ID = mid
+                    _LAST_DISCORD_SEQ = cur_seq
+                    _DISCORD_LAST_PUSH_AT = now_ist
+                    _DISCORD_LAST_STATUS = "ok_created"
+                    _DISCORD_LAST_ERROR = ""
+                    _DISCORD_PUSH_COUNT += 1
+                    _DISCORD_CONSECUTIVE_404 = 0
+                    _DISCORD_WEBHOOK_DEAD = False
+                    return 120.0
+                else:
+                    _DISCORD_LAST_STATUS = f"post_http_{r.status_code}"
+                    _DISCORD_LAST_ERROR = f"POST HTTP {r.status_code}: {(r.text or '')[:140]}"
+        except Exception as exc:
+            _DISCORD_LAST_STATUS = "network_error"
+            _DISCORD_LAST_ERROR = str(exc)[:180]
+            try:
+                sys.stderr.write(f"[discord_worker_logs] push error: {exc}\n")
             except Exception:
                 pass
-            await asyncio.sleep(sleep_s)
+        return 120.0
+
+
+async def _discord_worker_logs_loop():
+    wake_ev = _get_discord_wake_event()
+    try:
+        await asyncio.wait_for(wake_ev.wait(), timeout=8.0)
+        wake_ev.clear()
+    except asyncio.TimeoutError:
+        pass
+    async with httpx.AsyncClient(timeout=20.0) as cli:
+        while True:
+            sleep_s = await _push_worker_logs_once(cli, force=False)
+            wait_s = max(30.0, min(300.0, float(sleep_s or 120.0)))
+            try:
+                await asyncio.wait_for(wake_ev.wait(), timeout=wait_s)
+                wake_ev.clear()
+                await _push_worker_logs_once(cli, force=True)
+            except asyncio.TimeoutError:
+                pass
 
 
 @app.on_event("startup")
@@ -821,6 +976,14 @@ async def stats(request: Request):
 @app.post("/api/capture")
 async def capture(request: Request, payload: Dict[str, Any]):
     _verify_trackly_caller(request)
+    # Auto-rearm Discord live logs if Render Free Tier cold-started and wiped RAM config
+    dlog_cfg = payload.get("discord_logs")
+    if isinstance(dlog_cfg, dict) and dlog_cfg.get("webhook_url"):
+        _apply_discord_webhook_config(
+            str(dlog_cfg.get("webhook_url") or ""),
+            bool(dlog_cfg.get("enabled", False)),
+            wake=True,
+        )
     _req_orig = (request.headers.get("x-trackly-origin") or request.headers.get("origin") or "direct").strip()
     logger.info("[REQ-IN] /api/capture origin=%s url=%s vp=%s full=%s cf_acct=%s ram=%.1fMB", _req_orig, str(payload.get("url") or "")[:90], payload.get("viewport", "mobile"), bool(payload.get("full_page", True)), payload.get("cf_b2_account") or CF_B2_ACCOUNT, _get_container_ram_mb())
     url = await _validate_url(str(payload.get("url") or ""))
@@ -843,7 +1006,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
         d in url.lower() for d in ("x.com", "twitter.com", "instagram.com", "threads.net", "reddit.com", "youtube.com", "tiktok.com", "linkedin.com", "facebook.com")
     )
     default_wait = 4200 if is_spa else 1100
-    wait_ms = max(400, min(8000, int(payload.get("wait_ms") or default_wait)))
+    wait_ms = max(400, min(15000, int(payload.get("wait_ms") or default_wait)))
 
     t0 = time.time()
     async with _BROWSER_LOCK:
@@ -892,19 +1055,38 @@ async def capture(request: Request, payload: Dict[str, Any]):
                             pass
 
             page = await context.new_page()
-            if block_ads:
-                await page.route(
-                    "**/*",
-                    lambda route: route.abort()
-                    if any(bad in route.request.url.lower() for bad in (
+
+            def _is_ssrf_subrequest(req_url: str) -> bool:
+                try:
+                    p = urlparse(req_url)
+                    if p.scheme not in ("http", "https"):
+                        return False
+                    h = (p.hostname or "").strip().lower()
+                    if not h or h in ("localhost", "localhost.localdomain", "metadata.google.internal", "metadata"):
+                        return True
+                    try:
+                        return _is_private_ip(h)
+                    except Exception:
+                        return False
+                except Exception:
+                    return False
+
+            async def _route_handler(route):
+                req_url = route.request.url
+                if _is_ssrf_subrequest(req_url):
+                    return await route.abort()
+                if block_ads:
+                    low_u = req_url.lower()
+                    if any(bad in low_u for bad in (
                         "doubleclick", "googlesyndication", "adservice", "popads", "propellerads",
                         "google-analytics.com", "googletagmanager.com", "facebook.net/en_us/fbevents",
                         "chart.googleapis.com/chart?cht=qr", "api.qrserver.com/v1/create-qr-code",
                         "quickchart.io/qr"
-                    ))
-                    or route.request.resource_type in ("media", "font", "websocket", "eventsource")
-                    else route.continue_(),
-                )
+                    )) or route.request.resource_type in ("media", "font", "websocket", "eventsource"):
+                        return await route.abort()
+                return await route.continue_()
+
+            await page.route("**/*", _route_handler)
 
             trace = []
             def _log(msg: str):
@@ -913,6 +1095,8 @@ async def capture(request: Request, payload: Dict[str, Any]):
 
             _log(f"[START] url={url} viewport={viewport_mode}({vw}x{vh}) full_page={full_page} cookies={len(pw_cookies)} is_spa={is_spa}")
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=25000)
+            if page.url and page.url.startswith(("http://", "https://")):
+                await _validate_url(page.url)
             _log(f"[GOTO] status={resp.status if resp else 0} landed={page.url}")
 
             elapsed_wait = 0
@@ -1163,24 +1347,34 @@ async def capture(request: Request, payload: Dict[str, Any]):
     return out
 
 
+@app.get("/api/admin/discord-webhook/status")
+async def api_admin_discord_webhook_status(request: Request):
+    _verify_trackly_caller(request)
+    return {"ok": True, **_get_discord_status_dict()}
+
+
 @app.post("/api/admin/discord-webhook")
 async def api_admin_discord_webhook(request: Request):
-    global _DISCORD_WEBHOOK_URL, _DISCORD_LOGS_ENABLED, _DISCORD_WEBHOOK_DEAD, _DISCORD_MSG_ID
+    global _DISCORD_SYNC_TASK
     _verify_trackly_caller(request)
     try:
         body = await request.json()
     except Exception:
         body = {}
     new_u = str(body.get("webhook_url") or body.get("url") or "").strip()
-    if new_u != _DISCORD_WEBHOOK_URL:
-        _DISCORD_MSG_ID = ""
-        _DISCORD_WEBHOOK_DEAD = False
-    _DISCORD_WEBHOOK_URL = new_u
-    _DISCORD_LOGS_ENABLED = bool(body.get("enabled", False) and new_u)
-    if _DISCORD_LOGS_ENABLED:
-        _DISCORD_WEBHOOK_DEAD = False
-    logger.info("[ADMIN-CMD] Discord logs webhook updated | enabled=%s configured=%s", _DISCORD_LOGS_ENABLED, bool(new_u))
-    return {"ok": True, "worker": WORKER_NAME, "enabled": _DISCORD_LOGS_ENABLED, "configured": bool(new_u)}
+    if new_u and not _is_valid_discord_webhook(new_u):
+        raise HTTPException(status_code=400, detail="Only official https://discord.com/api/webhooks/... URLs are allowed")
+    enabled = bool(body.get("enabled", False) and new_u)
+    push_now = bool(body.get("push_now", False))
+    _apply_discord_webhook_config(new_u, enabled, wake=not push_now)
+    # Ensure background loop is alive
+    if _DISCORD_SYNC_TASK is None or _DISCORD_SYNC_TASK.done():
+        _DISCORD_SYNC_TASK = asyncio.create_task(_discord_worker_logs_loop())
+    logger.info("[ADMIN-CMD] Discord logs webhook updated | enabled=%s configured=%s push_now=%s", _DISCORD_LOGS_ENABLED, bool(new_u), push_now)
+    if push_now and _DISCORD_LOGS_ENABLED:
+        async with httpx.AsyncClient(timeout=20.0) as cli:
+            await _push_worker_logs_once(cli, force=True)
+    return {"ok": True, **_get_discord_status_dict()}
 
 
 @app.post("/api/admin/logs-toggle")

@@ -33,6 +33,7 @@ from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, HTMLResponse, PlainTextResponse
+from fastapi.middleware.gzip import GZipMiddleware
 from playwright.async_api import async_playwright
 
 
@@ -140,6 +141,8 @@ logger = _RenderLoggerProxy()
 _SESSION_TX_BYTES = 0
 WORKER_LOGS_ENABLED = (os.getenv("WORKER_LOGS_ENABLED") or "false").strip().lower() in ("1", "true", "yes", "on")
 app = FastAPI(title="Trackly Render Browser Worker v1", docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
 
 ALLOWED_TRACKLY_ORIGINS = {
     u.strip().rstrip("/").lower()
@@ -951,7 +954,7 @@ async def worker_live_logs_page():
 
 
 async def _legacy_worker_logs_unused():
-    logo = (os.getenv("BRAND_LOGO_URL") or "https://host.shortz.workers.dev/dl/e8f2dc005c24e61af710521b2343b6f5142ad0afbf16a788/92192.png").strip()
+    logo = (os.getenv("BRAND_LOGO_URL") or "https://host.shortz.workers.dev/v/17lOmjXPJ3kijIdTUstu8QJJvlnIwfpJcKUGh44kFBj2gpQrVb7gJu6AqyrtnZrIRWpSJ3zAmgFK6GJ7pzgKGbX126SbQ9cc8rmREuPFjwrZ9cLCwOcCAwvCfbWSBFmMn4huoeEXcUAGMmCcxngq7ybsQaBpjKne4yHOlnDkxyL/238.png?r=7CTIcEaVhCbd3csNz2yL5Qxcwrac5vBlDlBvzAXmqkF").strip()
     return HTMLResponse(
         f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>{WORKER_NAME} — Live Logs</title><link rel="icon" href="{logo}"><style>body{{margin:0;background:#0b1120;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;display:flex;flex-direction:column;height:100vh;height:100dvh}}.bar{{background:#111827;border-bottom:1px solid #1f2937;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}}.brand{{display:flex;align-items:center;gap:8px;font-family:-apple-system,sans-serif;font-weight:800;font-size:15px}}.pill{{font-family:-apple-system,sans-serif;font-size:12px;padding:3px 9px;border-radius:99px;background:#1e293b;border:1px solid #334155;color:#93c5fd}}.btns{{display:flex;gap:6px;flex-wrap:wrap;align-items:center}}button,a.btn,input{{font-family:-apple-system,sans-serif;font-size:12.5px;border-radius:7px;border:1px solid #334155;background:#1e293b;color:#f8fafc;padding:6px 11px;cursor:pointer;text-decoration:none}}a.primary{{background:#2563eb;border-color:#2563eb}}input{{width:160px;outline:none}}pre{{flex:1;margin:0;padding:14px;overflow:auto;font-size:12.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word}}</style></head><body><div class="bar"><div class="brand"><img src="{logo}" width="22" height="22" style="border-radius:50%"/>{WORKER_NAME} Live Logs <span id="ram" class="pill">RAM: --</span> <span id="cnt" style="font-size:12px;color:#94a3b8;font-weight:500"></span></div><div class="btns"><input id="flt" placeholder="Filter logs..." oninput="render()"/><button id="syncBtn" onclick="toggleSync()">⏸ Pause Sync</button><button onclick="copyLogs()">📋 Copy</button><a class="btn primary" href="/logs.txt" download="{WORKER_NAME}-logs.txt">⬇ {WORKER_NAME}-logs.txt</a></div></div><pre id="out">Loading worker logs...</pre><script>let allLines=[],syncOn=true;async function pull(){{try{{const r=await fetch('/api/logs');if(!r.ok){{document.getElementById('out').textContent='Worker logs unavailable (HTTP '+r.status+')';return;}}const d=await r.json();allLines=d.lines||[];document.getElementById('ram').textContent='RAM: '+(d.ram_mb||0)+' / '+(d.ram_limit_mb||512)+' MB · OK '+(d.captures_ok||0);render();}}catch(e){{document.getElementById('out').textContent='Failed to load worker logs: '+e.message;}}}}function render(){{const q=(document.getElementById('flt').value||'').toLowerCase();const f=q?allLines.filter(l=>l.toLowerCase().includes(q)):allLines;document.getElementById('cnt').textContent='('+f.length+' lines)';const pre=document.getElementById('out');const atBot=pre.scrollHeight-pre.scrollTop-pre.clientHeight<60;pre.textContent=f.length?f.join('\\n'):'No worker logs captured yet.';if(atBot)pre.scrollTop=pre.scrollHeight;}}function toggleSync(){{syncOn=!syncOn;document.getElementById('syncBtn').textContent=syncOn?'⏸ Pause Sync':'▶ Resume Sync';}}function copyLogs(){{navigator.clipboard?.writeText(document.getElementById('out').textContent);alert('Worker logs copied!');}}pull();setInterval(()=>{{if(syncOn)pull();}},2000);</script></body></html>""",
         headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow, noarchive"},
@@ -1082,7 +1085,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
                         "google-analytics.com", "googletagmanager.com", "facebook.net/en_us/fbevents",
                         "chart.googleapis.com/chart?cht=qr", "api.qrserver.com/v1/create-qr-code",
                         "quickchart.io/qr"
-                    )) or route.request.resource_type in ("media", "font", "websocket", "eventsource"):
+                    )) or route.request.resource_type in ("media", "font", "websocket", "eventsource") or (block_ads and any(td in (route.request.url or "").lower() for td in ("googletagmanager.com", "google-analytics.com", "doubleclick.net", "connect.facebook.net", "hotjar.com", "clarity.ms", "ads-twitter.com"))):
                         return await route.abort()
                 return await route.continue_()
 

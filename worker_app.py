@@ -190,7 +190,9 @@ def _verify_trackly_caller(request: Request):
     if not allowed:
         logger.error("[AUTH-FAIL] TRACKLY_URL allowlist not configured; rejecting (fail-closed mutual auth)")
         raise HTTPException(status_code=503, detail="TRACKLY_URL not configured on worker")
-    caller_orig = (request.headers.get("x-trackly-origin") or request.headers.get("origin") or "").strip().rstrip("/").lower()
+    _raw_co = (request.headers.get("x-trackly-origin") or request.headers.get("origin") or "").strip().rstrip("/").lower()
+    _pco = urlparse(_raw_co)
+    caller_orig = f"{_pco.scheme}://{_pco.netloc}" if (_pco.scheme and _pco.netloc) else _raw_co
     if not caller_orig or caller_orig not in allowed:
         logger.warning("[AUTH-FAIL] Rejected origin=%r not in TRACKLY_URL allowlist", caller_orig)
         raise HTTPException(status_code=403, detail="Origin not in TRACKLY_URL allowlist")
@@ -1085,6 +1087,8 @@ async def capture(request: Request, payload: Dict[str, Any]):
                 req_url = route.request.url
                 if _is_ssrf_subrequest(req_url):
                     return await route.abort()
+                if route.request.resource_type == "document":
+                    return await route.continue_()
                 if block_ads:
                     low_u = req_url.lower()
                     if any(bad in low_u for bad in (

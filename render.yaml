@@ -14,6 +14,6 @@ services:
       - key: CF_B2_API_TOKEN
         sync: false
       - key: CF_B2_ACCOUNT
-        value: "a"
+        value: "main"
       - key: BRAND_LOGO_URL
         sync: false

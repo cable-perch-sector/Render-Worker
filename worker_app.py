@@ -874,7 +874,7 @@ async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_accoun
     if not (cf_url and cf_tok and img_bytes):
         return ""
     base = cf_url.rstrip("/")
-    acct = (cf_account or CF_B2_ACCOUNT or "a").strip()
+    acct = (cf_account or CF_B2_ACCOUNT or "main").strip()
     sha256_hex = hashlib.sha256(img_bytes).hexdigest()
     stamp = datetime.now(IST_OFFSET).strftime("%Y%m%d-%H%M%S")
     fname = f"snapshots/RW-{stamp}-{sha256_hex[:10]}.jpg"
@@ -888,7 +888,14 @@ async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_accoun
     try:
         client = _get_http_client()
         if True:
-            resp = await client.post(f"{base}/api/v1/files/upload", headers=headers, content=img_bytes)
+            resp = await client.post(
+                f"{base}/api/v1/upload",
+                params={"bucket": cf_account or "main", "filename": f"shot_{int(time.time())}.jpg"},
+                headers={"Authorization": f"Bearer {cf_tok}", "Content-Type": "image/jpeg"},
+                content=img_bytes,
+            )
+            if resp.status_code in (404, 405):
+                resp = await client.post(f"{base}/api/v1/files/upload", headers=headers, content=img_bytes)
             if resp.status_code in (404, 405):
                 resp = await client.post(f"{base}/api/upload", headers=headers, content=img_bytes)
             ct = (resp.headers.get("content-type") or "").lower()

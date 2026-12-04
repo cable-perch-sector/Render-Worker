@@ -158,7 +158,9 @@ RENDER_WORKER_API = (
 ).strip()
 CF_B2_WORKER_URL = (os.getenv("CF_B2_WORKER_URL") or "").strip().rstrip("/")
 CF_B2_API_TOKEN = (os.getenv("CF_B2_API_TOKEN") or "").strip()
-CF_B2_ACCOUNT = (os.getenv("CF_B2_ACCOUNT") or "auto").strip() or "auto"
+CF_B2_ACCOUNT = (os.getenv("CF_B2_ACCOUNT") or "main").strip() or "main"
+if CF_B2_ACCOUNT.lower() == "auto":
+    CF_B2_ACCOUNT = "main"
 
 def _get_active_worker_token() -> str:
     return (
@@ -464,11 +466,44 @@ def _check_auth(auth_header: Optional[str]):
 def _is_private_ip(ip_str: str) -> bool:
     try:
         ip = ipaddress.ip_address(ip_str.strip())
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-            ip = ip.ipv4_mapped
-        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+        if isinstance(ip, ipaddress.IPv6Address):
+            if ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+            elif ip.sixtofour is not None and _is_private_ip(str(ip.sixtofour)):
+                return True
+            elif ip.teredo is not None:
+                if _is_private_ip(str(ip.teredo[0])) or _is_private_ip(str(ip.teredo[1])):
+                    return True
+        if ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10"):
+            return True
+        return (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        )
     except ValueError:
         return True
+
+
+def _is_obfuscated_or_local_host(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return True
+    if h in ("localhost", "localhost.localdomain", "metadata.google.internal", "metadata", "ip6-localhost", "ip6-loopback"):
+        return True
+    if h.endswith((".local", ".internal", ".localhost", ".home.arpa", ".localdomain")):
+        return True
+    if re.fullmatch(r"\d+", h) or re.fullmatch(r"0x[0-9a-f]+", h):
+        return True
+    parts = h.split(".")
+    if len(parts) in (2, 3, 4) and all(re.fullmatch(r"(?:0x[0-9a-f]+|0[0-7]+|\d+)", p) for p in parts):
+        if any((p.startswith("0x") or (len(p) > 1 and p.startswith("0"))) for p in parts) or len(parts) < 4:
+            return True
+    return False
 
 
 async def _validate_url(url: str) -> str:
@@ -477,8 +512,8 @@ async def _validate_url(url: str) -> str:
         raise HTTPException(status_code=400, detail="Only valid http/https URLs allowed")
     p = urlparse(u)
     host = (p.hostname or "").strip().lower()
-    if not host or host in ("localhost", "localhost.localdomain", "metadata.google.internal", "metadata"):
-        raise HTTPException(status_code=400, detail="Private/local URLs blocked")
+    if _is_obfuscated_or_local_host(host):
+        raise HTTPException(status_code=400, detail="Private/local/obfuscated URLs blocked")
     try:
         ipaddress.ip_address(host)
         if _is_private_ip(host):
@@ -487,13 +522,13 @@ async def _validate_url(url: str) -> str:
         try:
             loop = asyncio.get_running_loop()
             infos = await asyncio.wait_for(loop.getaddrinfo(host, None), timeout=4.0)
-            for info in infos:
-                if _is_private_ip(info[4][0]):
-                    raise HTTPException(status_code=400, detail="Hostname resolves to private IP")
-        except HTTPException:
-            raise
         except Exception:
-            pass
+            raise HTTPException(status_code=400, detail="Hostname could not be resolved (SSRF fail-closed)")
+        if not infos:
+            raise HTTPException(status_code=400, detail="Hostname returned no DNS records")
+        for info in infos:
+            if _is_private_ip(info[4][0]):
+                raise HTTPException(status_code=400, detail="Hostname resolves to private IP")
     return u
 
 
@@ -872,11 +907,13 @@ async def _on_shutdown():
 
 
 async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_account: str = "") -> str:
-    """Uploads snapshot to Cloudflare B2 Gateway v7 and ALWAYS returns a browser-previewable URL (never tampering with signatures)."""
+    """Uploads snapshot to Cloudflare Hosting (`main` bucket) with transient retry and ALWAYS returns a browser-previewable URL."""
     if not (cf_url and cf_tok and img_bytes):
         return ""
     base = cf_url.rstrip("/")
     acct = (cf_account or CF_B2_ACCOUNT or "main").strip()
+    if not acct or acct.lower() == "auto":
+        acct = "main"
     sha256_hex = hashlib.sha256(img_bytes).hexdigest()
     stamp = datetime.now(IST_OFFSET).strftime("%Y%m%d-%H%M%S")
     fname = f"snapshots/RW-{stamp}-{sha256_hex[:10]}.jpg"
@@ -887,13 +924,13 @@ async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_accoun
         "X-Dedupe": "1",
         "Content-Type": "image/jpeg",
     }
-    try:
-        client = _get_http_client()
-        if True:
+    client = _get_http_client()
+    for attempt in range(2):
+        try:
             resp = await client.post(
                 f"{base}/api/v1/upload",
-                params={"bucket": cf_account or "main", "filename": f"shot_{int(time.time())}.jpg"},
-                headers={"Authorization": f"Bearer {cf_tok}", "Content-Type": "image/jpeg"},
+                params={"bucket": acct, "filename": f"shot_{int(time.time())}.jpg"},
+                headers=headers,
                 content=img_bytes,
             )
             if resp.status_code in (404, 405):
@@ -902,7 +939,10 @@ async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_accoun
                 resp = await client.post(f"{base}/api/upload", headers=headers, content=img_bytes)
             ct = (resp.headers.get("content-type") or "").lower()
             if resp.status_code not in (200, 201) or "json" not in ct:
-                logger.warning("[CF-B2-ERR] status=%s ct=%s body=%r", resp.status_code, ct, (resp.text or "")[:120])
+                logger.warning("[CF-B2-ERR] attempt=%d status=%s ct=%s body=%r", attempt + 1, resp.status_code, ct, (resp.text or "")[:120])
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                    await asyncio.sleep(1.2)
+                    continue
                 return ""
             j = resp.json()
             # 1. Prefer v7 native browser preview_url directly
@@ -927,8 +967,10 @@ async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_accoun
                 except Exception as _se:
                     logger.warning("[CF-B2-SIGN-WARN] %s", _se)
             return _strip_download_params(raw_url)
-    except Exception as exc:
-        logger.warning("[CF-B2-ERR] %s: %s", type(exc).__name__, exc)
+        except Exception as exc:
+            logger.warning("[CF-B2-ERR] attempt=%d %s: %s", attempt + 1, type(exc).__name__, exc)
+            if attempt == 0:
+                await asyncio.sleep(1.2)
     return ""
 
 
@@ -1010,7 +1052,9 @@ async def capture(request: Request, payload: Dict[str, Any]):
     return_base64 = bool(payload.get("return_base64", False))
     cf_url = str(payload.get("cf_b2_worker_url") or CF_B2_WORKER_URL).strip()
     cf_tok = str(payload.get("cf_b2_api_token") or CF_B2_API_TOKEN).strip()
-    cf_acct = str(payload.get("cf_b2_account") or CF_B2_ACCOUNT).strip()
+    cf_acct = str(payload.get("cf_b2_account") or CF_B2_ACCOUNT or "main").strip()
+    if not cf_acct or cf_acct.lower() == "auto":
+        cf_acct = "main"
     cookie_str = str(payload.get("cookies") or "").strip()
     cookie_objects = payload.get("cookie_objects")
     has_cookies = bool(cookie_str or (isinstance(cookie_objects, list) and len(cookie_objects) > 0))
@@ -1025,6 +1069,10 @@ async def capture(request: Request, payload: Dict[str, Any]):
         if await request.is_disconnected():
             logger.info("[QUEUE-SKIP] Client disconnected before capture started for %s", url)
             raise HTTPException(status_code=499, detail="Client disconnected")
+        if _get_container_ram_mb() >= _RAM_RECYCLE_MB:
+            logger.info("[RAM-GUARD-PRE] RAM %.1fMB >= %dMB — recycling Chromium before capture", _get_container_ram_mb(), _RAM_RECYCLE_MB)
+            await _close_warm_browser()
+            gc.collect()
         context = None
         try:
             browser = await _get_warm_browser()
@@ -1074,14 +1122,15 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     if p.scheme not in ("http", "https"):
                         return False
                     h = (p.hostname or "").strip().lower()
-                    if not h or h in ("localhost", "localhost.localdomain", "metadata.google.internal", "metadata"):
+                    if _is_obfuscated_or_local_host(h):
                         return True
                     try:
+                        ipaddress.ip_address(h)
                         return _is_private_ip(h)
-                    except Exception:
+                    except ValueError:
                         return False
                 except Exception:
-                    return False
+                    return True
 
             async def _route_handler(route):
                 req_url = route.request.url
@@ -1213,6 +1262,8 @@ async def capture(request: Request, payload: Dict[str, Any]):
                         if "/accounts/onetap" in (page.url or "").lower():
                             _log(f"[IG-ONETAP] Navigating back to target {url}")
                             resp = await page.goto(url, wait_until="domcontentloaded", timeout=22000)
+                            if page.url and page.url.startswith(("http://", "https://")):
+                                await _validate_url(page.url)
                             await page.wait_for_timeout(2200)
                         else:
                             break
@@ -1283,8 +1334,9 @@ async def capture(request: Request, payload: Dict[str, Any]):
             shot_kwargs: Dict[str, Any] = {"type": "jpeg", "quality": eff_quality}
             if full_page:
                 shot_kwargs["full_page"] = True
-                if is_spa and doc_h_raw > 14000:
-                    shot_kwargs["clip"] = {"x": 0, "y": 0, "width": vw, "height": 14000}
+                max_clip_h = 14000 if is_spa else 18000
+                if doc_h_raw > max_clip_h:
+                    shot_kwargs["clip"] = {"x": 0, "y": 0, "width": vw, "height": max_clip_h}
             img_bytes = await page.screenshot(**shot_kwargs)
             # Anti-Splash-Screen Retry (e.g. 7.5KB Instagram "from Meta" splash screen)
             if is_spa and len(img_bytes) < 13000:
@@ -1298,6 +1350,8 @@ async def capture(request: Request, payload: Dict[str, Any]):
                 img_bytes = await page.screenshot(**shot_kwargs)
             http_status = resp.status if resp else 200
             final_url = page.url
+            if final_url and final_url.startswith(("http://", "https://")):
+                await _validate_url(final_url)
             ram_now = _get_container_ram_mb()
             global _SESSION_TX_BYTES
             _SESSION_TX_BYTES += len(img_bytes)

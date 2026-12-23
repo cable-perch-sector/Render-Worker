@@ -23,6 +23,7 @@ import secrets
 from contextlib import asynccontextmanager
 import ipaddress
 import logging
+import math
 import socket
 import sys
 import traceback
@@ -187,6 +188,8 @@ DEFAULT_LOG_WEBHOOK_URL = "https://discord.com/api/webhooks/1585160246349791317/
 CDN_MAX_FILE_BYTES = 52_428_800  # 50 MiB hard cap per CDN E2E API v3.0.0
 
 CF_B2_WORKER_URL = (os.getenv("CF_B2_WORKER_URL") or os.getenv("CDN_API_URL") or "").strip().rstrip("/")
+if CF_B2_WORKER_URL and not CF_B2_WORKER_URL.startswith(("http://", "https://")):
+    CF_B2_WORKER_URL = f"https://{CF_B2_WORKER_URL}"
 CF_B2_API_TOKEN = (os.getenv("CF_B2_API_TOKEN") or os.getenv("CDN_API_TOKEN") or os.getenv("MASTER_API_TOKEN") or "").strip()
 CF_B2_ACCOUNT = (os.getenv("CF_B2_ACCOUNT") or os.getenv("CDN_BUCKET") or "main").strip() or "main"
 if CF_B2_ACCOUNT.lower() == "auto":
@@ -249,7 +252,7 @@ _HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 def _get_http_client() -> httpx.AsyncClient:
     global _HTTP_CLIENT
     if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
-        _HTTP_CLIENT = httpx.AsyncClient(timeout=22.0, limits=httpx.Limits(max_connections=10, max_keepalive_connections=5))
+        _HTTP_CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(18.0, connect=6.0), limits=httpx.Limits(max_connections=10, max_keepalive_connections=5))
     return _HTTP_CLIENT
 
 _MAX_USES_PER_BROWSER = int(os.getenv("MAX_USES_PER_BROWSER") or "2")
@@ -876,7 +879,7 @@ async def _push_worker_logs_once(cli: httpx.AsyncClient, force: bool = False) ->
             f"🖥️ **{fname[:-9]} Live Logs** · Updated `{now_ist}` · RAM `{_get_container_ram_mb()}MB/512MB`"
             f" · `{len(lines)}` lines"
             + (f" · ⚠️ `{err_cnt}` errors" if err_cnt else "")
-            + " · Sync `Every 3m`"
+            + f" · Slot `+{int(_worker_stagger_offset_seconds())//60:02d}:{int(_worker_stagger_offset_seconds())%60:02d}s` · Every `3m`"
         )
         files = {"files[0]": (fname, raw, "text/plain; charset=utf-8")}
 
@@ -968,14 +971,32 @@ async def _push_worker_logs_once(cli: httpx.AsyncClient, force: bool = False) ->
 
 
 def _worker_stagger_offset_seconds() -> float:
+    """Deterministic 15s-spaced slot inside the 180s (3m) wall-clock cycle: Worker-1=:15s .. Worker-11=:165s (Trackly-Core owns :00s)."""
+    env_off = (os.getenv("WORKER_LOG_SLOT_OFFSET_SEC") or "").strip()
+    if env_off.isdigit():
+        return float(max(15, min(165, int(env_off))))
     m = re.search(r"(\d+)", WORKER_NAME)
     idx = int(m.group(1)) if m else (abs(hash(WORKER_NAME)) % 11 + 1)
-    return float(((idx - 1) % 12 + 1) * 15)
+    return float(((idx - 1) % 11 + 1) * 15)
+
+
+def _seconds_until_next_wall_slot(period_sec: float = _WORKER_SYNC_INTERVAL_SEC, offset_sec: float = 15.0, min_sleep: float = 5.0) -> float:
+    """Computes exact seconds until this worker's deterministic wall-clock slot (zero collisions across workers + Trackly-Core)."""
+    now = time.time()
+    p_sec = max(60.0, float(period_sec or 180.0))
+    off = float(offset_sec or 15.0) % p_sec
+    cycle_start = math.floor(now / p_sec) * p_sec
+    target = cycle_start + off
+    if target <= now + min_sleep:
+        target += p_sec
+    return max(min_sleep, target - now)
 
 
 async def _discord_worker_logs_loop():
     wake_ev = _get_discord_wake_event()
-    init_wait = _worker_stagger_offset_seconds()
+    slot_off = _worker_stagger_offset_seconds()
+    init_wait = _seconds_until_next_wall_slot(_WORKER_SYNC_INTERVAL_SEC, slot_off, min_sleep=5.0)
+    logger.info("[LOG-SCHED] Independent Discord sync armed | slot=+%02d:%02ds every 3m | first_push_in=%.1fs", int(slot_off)//60, int(slot_off)%60, init_wait)
     try:
         await asyncio.wait_for(wake_ev.wait(), timeout=init_wait)
         wake_ev.clear()
@@ -984,7 +1005,12 @@ async def _discord_worker_logs_loop():
     async with httpx.AsyncClient(timeout=20.0) as cli:
         while True:
             sleep_s = await _push_worker_logs_once(cli, force=False)
-            wait_s = max(45.0, min(610.0, float(sleep_s or _WORKER_SYNC_INTERVAL_SEC)))
+            wall_wait = _seconds_until_next_wall_slot(_WORKER_SYNC_INTERVAL_SEC, slot_off, min_sleep=10.0)
+            if _WORKER_RATE_LIMIT_UNTIL > time.monotonic():
+                wait_s = max(wall_wait, float(sleep_s or _WORKER_SYNC_INTERVAL_SEC))
+            else:
+                wait_s = wall_wait
+            wait_s = max(10.0, min(610.0, wait_s))
             try:
                 await asyncio.wait_for(wake_ev.wait(), timeout=wait_s)
                 wake_ev.clear()
@@ -1044,7 +1070,9 @@ async def _upload_to_cf_b2(
     if len(img_bytes) > CDN_MAX_FILE_BYTES:
         logger.warning("[CDN-V3-ERR] Snapshot %d bytes exceeds 50 MiB CDN v3.0.0 hard cap", len(img_bytes))
         return ""
-    base = cf_url.rstrip("/")
+    base = cf_url.strip().rstrip("/")
+    if base and not base.startswith(("http://", "https://")):
+        base = f"https://{base}"
     bucket = (cf_account or CF_B2_ACCOUNT or "main").strip()
     if not bucket or bucket.lower() == "auto":
         bucket = "main"
@@ -1120,9 +1148,12 @@ async def _upload_to_cf_b2(
                 dl_url = f"{base}{dl_url}"
             return dl_url
         except Exception as exc:
-            logger.warning("[CDN-V3-ERR] attempt=%d %s", attempt + 1, type(exc).__name__)
-            if attempt < 2:
-                await asyncio.sleep(1.2)
+            _cdn_host = urlparse(base).netloc or base[:60]
+            logger.warning("[CDN-V3-ERR] attempt=%d host=%s %s: %s", attempt + 1, _cdn_host, type(exc).__name__, str(exc)[:140])
+            if attempt < 1:
+                await asyncio.sleep(0.8)
+            else:
+                break
     return ""
 
 
@@ -1174,14 +1205,7 @@ async def stats(request: Request):
 @app.post("/api/capture")
 async def capture(request: Request, payload: Dict[str, Any]):
     _verify_trackly_caller(request)
-    # Auto-rearm Discord live logs if Render Free Tier cold-started and wiped RAM config
-    dlog_cfg = payload.get("discord_logs")
-    if isinstance(dlog_cfg, dict) and dlog_cfg.get("webhook_url"):
-        _apply_discord_webhook_config(
-            str(dlog_cfg.get("webhook_url") or ""),
-            bool(dlog_cfg.get("enabled", False)),
-            wake=True,
-        )
+    # Worker Discord logs run 100% independently on exact wall-clock slots (never overridden by Trackly payloads)
     _req_orig = (request.headers.get("x-trackly-origin") or request.headers.get("origin") or "direct").strip()
     logger.info("[REQ-IN] /api/capture origin=%s url=%s vp=%s full=%s cf_acct=%s ram=%.1fMB", _req_orig, str(payload.get("url") or "")[:90], payload.get("viewport", "mobile"), bool(payload.get("full_page", True)), payload.get("cf_b2_account") or CF_B2_ACCOUNT, _get_container_ram_mb())
     url = await _validate_url(str(payload.get("url") or ""))
@@ -1194,8 +1218,11 @@ async def capture(request: Request, payload: Dict[str, Any]):
     block_ads = bool(payload.get("block_ads", True))
     quality = max(40, min(90, int(payload.get("quality") or 70)))
     return_base64 = bool(payload.get("return_base64", False))
-    cf_url = str(payload.get("cdn_api_url") or payload.get("cf_b2_worker_url") or CF_B2_WORKER_URL).strip()
-    cf_tok = str(payload.get("cdn_api_token") or payload.get("cf_b2_api_token") or CF_B2_API_TOKEN).strip()
+    # Prefer the worker's own CF_B2_WORKER_URL / CF_B2_API_TOKEN env vars first; fall back to Trackly payload if unset
+    cf_url = str(CF_B2_WORKER_URL or payload.get("cdn_api_url") or payload.get("cf_b2_worker_url") or "").strip().rstrip("/")
+    if cf_url and not cf_url.startswith(("http://", "https://")):
+        cf_url = f"https://{cf_url}"
+    cf_tok = str(CF_B2_API_TOKEN or payload.get("cdn_api_token") or payload.get("cf_b2_api_token") or "").strip()
     cf_acct = str(payload.get("cdn_bucket") or payload.get("cf_b2_account") or CF_B2_ACCOUNT or "main").strip()
     cdn_be = str(payload.get("cdn_backend") or CDN_BACKEND or "dual").strip()
     cdn_hmac = bool(payload.get("cdn_require_hmac", CDN_REQUIRE_HMAC))

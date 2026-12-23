@@ -2073,12 +2073,12 @@ async def capture(request: Request, payload: Dict[str, Any]):
 
                 title = (await page.title()) or ""
                 text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
-                # Dynamic full-length scroll ceiling (Chromium bitmap safe max = 32,000px)
-                max_allowed_h = max(4000, min(32000, int(payload.get("max_height") or 32000)))
+                # Mobile-safe full-length ceiling (12,000px default, 15,000px hard cap so Android/iOS GPU texture 16,384px limit never breaks rendering and 512MB RAM stays safe)
+                max_allowed_h = max(4000, min(15000, int(payload.get("max_height") or 12000)))
                 if not disable_js and full_page and time.monotonic() < _cap_deadline - 4.0:
                     try:
                         prev_h = 0
-                        for _scroll_pass in range(10):
+                        for _scroll_pass in range(6):
                             if time.monotonic() >= _cap_deadline - 3.5:
                                 break
                             cur_h = int(await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)") or vh)
@@ -2130,8 +2130,10 @@ async def capture(request: Request, payload: Dict[str, Any]):
                 await context.close()
                 context = None
                 gc.collect()
-                if doc_h_raw > 14000 or _get_container_ram_mb() >= _RAM_RECYCLE_MB:
-                    _log(f"[RAM-GUARD] RAM {_get_container_ram_mb()}MB >= {_RAM_RECYCLE_MB}MB — recycling Chromium proactively to prevent 512MB OOM")
+                _post_ram = _get_container_ram_mb()
+                if doc_h_raw > 14000 or _post_ram >= _RAM_RECYCLE_MB:
+                    _reason = f"tall page ({doc_h_raw}px)" if _post_ram < _RAM_RECYCLE_MB else f"RAM {_post_ram}MB >= {_RAM_RECYCLE_MB}MB"
+                    _log(f"[RAM-GUARD] {_reason} (RAM {_post_ram}MB/512MB) — recycling Chromium proactively to prevent 512MB OOM")
                     await _close_warm_browser()
                     gc.collect()
                 return (img_bytes, title, text, http_status, final_url, doc_h_raw, captured_h, truncated, pw_cookies, cookies_expired_skipped, trace)

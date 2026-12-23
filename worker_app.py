@@ -1357,44 +1357,7 @@ _ring_handler = _WorkerRingHandler()
 _ring_handler.setFormatter(logging.Formatter("%(message)s"))
 logging.getLogger().addHandler(_ring_handler)
 
-_WORKER_LOGS_HTML = """<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Worker Live Logs</title>
-<style>
-*{box-sizing:border-box}body{margin:0;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif;height:100dvh;display:flex;flex-direction:column}
-.bar{display:flex;align-items:center;gap:8px;padding:10px 14px;background:#111827;border-bottom:1px solid #1f2937;flex-wrap:wrap}
-.title{font-weight:800;font-size:14px;color:#fff;margin-right:auto}
-.ctrl{background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:8px;padding:6px 10px;font-size:12px}
-.btn{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:6px 12px;font-size:12px;font-weight:700;cursor:pointer}
-.btn.sec{background:#1e293b;color:#cbd5e1;border:1px solid #334155}.btn.red{background:#991b1b;color:#fee2e2}
-#box{flex:1;overflow-y:auto;padding:10px 14px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.55}
-.row{display:flex;gap:8px;padding:2px 6px;border-bottom:1px solid rgba(30,41,59,.45);word-break:break-word}
-.ts{color:#64748b;white-space:nowrap}.src{color:#38bdf8;font-weight:700;white-space:nowrap}.lvl{font-weight:700;min-width:56px}
-.INFO{color:#4ade80}.WARNING{color:#fbbf24}.ERROR,.CRITICAL{color:#f87171}.msg{flex:1;white-space:pre-wrap}
-</style></head><body>
-<div class="bar"><span class="title" id="t">Render Worker Live Logs</span>
-<select id="lvl" class="ctrl"><option value="ALL">ALL</option><option value="INFO">INFO</option><option value="WARNING">WARNING</option><option value="ERROR">ERROR</option></select>
-<input id="q" class="ctrl" placeholder="Search..." />
-<button class="btn" onclick="location.href='/logs?format=json'">JSON</button>
-<button class="btn sec" onclick="load()">Refresh</button>
-<button class="btn red" onclick="clearLogs()">Clear</button></div>
-<div id="box">Loading...</div>
-<script>
-function esc(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
-async function load(){
-  try{
-    const p=new URLSearchParams({level:document.getElementById("lvl").value,search:document.getElementById("q").value.trim(),limit:"800"});
-    const r=await fetch("/api/logs?"+p.toString(),{credentials:"same-origin"});
-    if(!r.ok)throw new Error("HTTP "+r.status);
-    const d=await r.json();
-    document.getElementById("t").textContent=(d.service||"Render Worker")+" Logs ("+(d.returned||0)+"/"+(d.total_buffered||0)+")";
-    const rows=d.logs||[];
-    document.getElementById("box").innerHTML=rows.length?rows.map(e=>"<div class=row><span class=ts>"+esc(e.timestamp)+"</span><span class=src>["+esc(e.source)+"]</span><span class=\"lvl "+esc(e.level)+"\">"+esc(e.level)+"</span><span class=msg>"+esc(e.message)+"</span></div>").join(""):"No matching logs yet.";
-  }catch(e){document.getElementById("box").textContent="Error: "+e.message;}
-}
-async function clearLogs(){if(!confirm("Clear worker logs?"))return;await fetch("/api/logs/clear",{method:"POST"});load();}
-document.getElementById("lvl").onchange=load;document.getElementById("q").oninput=load;load();setInterval(load,3000);
-</script></body></html>"""
+_WORKER_LOGS_HTML = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Worker Live Logs</title><style>*{box-sizing:border-box}body{margin:0;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif;height:100dvh;display:flex;flex-direction:column}.bar{display:flex;align-items:center;gap:8px;padding:10px 14px;background:#111827;border-bottom:1px solid #1f2937;flex-wrap:wrap}.title{font-weight:800;font-size:14px;color:#fff;margin-right:auto}.ctrl{background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:8px;padding:6px 10px;font-size:12px}.btn{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:6px 12px;font-size:12px;font-weight:700;cursor:pointer}.btn.sec{background:#1e293b;color:#cbd5e1;border:1px solid #334155}.btn.red{background:#991b1b;color:#fee2e2}#auth-box{display:none;margin:36px auto;padding:20px;max-width:420px;width:calc(100% - 28px);background:#111827;border:1px solid #1f2937;border-radius:12px}#auth-box h3{margin:0 0 8px;font-size:15px}#auth-box p{margin:0 0 12px;font-size:12px;color:#94a3b8;line-height:1.45}#box{flex:1;overflow-y:auto;padding:10px 14px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.55}.row{display:flex;gap:8px;padding:2px 6px;border-bottom:1px solid rgba(30,41,59,.45);word-break:break-word}.ts{color:#64748b;white-space:nowrap}.src{color:#38bdf8;font-weight:700;white-space:nowrap}.lvl{font-weight:700;min-width:56px}.INFO{color:#4ade80}.WARNING{color:#fbbf24}.ERROR,.CRITICAL{color:#f87171}.msg{flex:1;white-space:pre-wrap}</style></head><body><div class="bar"><span class="title" id="t">Render Worker Live Logs</span><select id="lvl" class="ctrl"><option value="ALL">ALL</option><option value="INFO">INFO</option><option value="WARNING">WARNING</option><option value="ERROR">ERROR</option></select><input id="q" class="ctrl" placeholder="Search..." /><button class="btn" onclick="dlJson()">JSON</button><button class="btn sec" onclick="load()">Refresh</button><button class="btn red" onclick="clearLogs()">Clear</button></div><div id="auth-box"><h3>Enter Worker Token</h3><p>This worker protects logs with <code>RENDER_WORKER_API</code>. Enter it below to view logs live, or view all worker logs together in Trackly <strong>/logs</strong>.</p><input id="tok-in" class="ctrl" type="password" placeholder="RENDER_WORKER_API token" style="width:100%;margin-bottom:10px" /><button class="btn" style="width:100%" onclick="saveTok()">Unlock Logs</button><div id="auth-err" style="margin-top:8px;font-size:12px;color:#f87171"></div></div><div id="box">Loading...</div><script>let _tok=new URLSearchParams(location.search).get("token")||"";if(_tok&&history.replaceState){history.replaceState(null,"",location.pathname);}function esc(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}function authHdrs(){return _tok?{Authorization:"Bearer "+_tok}:{};}function saveTok(){_tok=(document.getElementById("tok-in").value||"").trim();document.getElementById("auth-err").textContent="";load();}async function load(){try{const p=new URLSearchParams({level:document.getElementById("lvl").value,search:document.getElementById("q").value.trim(),limit:"800"});const r=await fetch("/api/logs?"+p.toString(),{credentials:"same-origin",headers:authHdrs()});if(r.status===401){document.getElementById("auth-box").style.display="block";document.getElementById("box").innerHTML="";if(_tok)document.getElementById("auth-err").textContent="Token mismatch — check RENDER_WORKER_API on this Render service.";return;}document.getElementById("auth-box").style.display="none";if(!r.ok)throw new Error("HTTP "+r.status);const d=await r.json();document.getElementById("t").textContent=(d.service||"Render Worker")+" Logs ("+(d.returned||0)+"/"+(d.total_buffered||0)+")";const rows=d.logs||[];document.getElementById("box").innerHTML=rows.length?rows.map(e=>"<div class=row><span class=ts>"+esc(e.timestamp)+"</span><span class=src>["+esc(e.source)+"]</span><span class=\"lvl "+esc(e.level)+"\">"+esc(e.level)+"</span><span class=msg>"+esc(e.message)+"</span></div>").join(""):"No matching logs yet.";}catch(e){document.getElementById("box").textContent="Error: "+e.message;}}async function dlJson(){const r=await fetch("/api/logs/download",{credentials:"same-origin",headers:authHdrs()});if(r.status===401){document.getElementById("auth-box").style.display="block";return;}const blob=await r.blob();const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="worker_logs.json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1500);setTimeout(load,250);}async function clearLogs(){if(!confirm("Clear worker logs?"))return;await fetch("/api/logs/clear",{method:"POST",headers:authHdrs()});load();}document.getElementById("lvl").onchange=load;document.getElementById("q").oninput=load;load();setInterval(load,3000);</script></body></html>"""
 
 def _filter_worker_logs(level: str = "ALL", search: str = "", limit: int = 800):
     lvl = (level or "ALL").strip().upper()
@@ -1409,11 +1372,15 @@ def _filter_worker_logs(level: str = "ALL", search: str = "", limit: int = 800):
     return out[-cap:], len(items)
 
 def _check_worker_logs_auth(request: Request):
-    tok = (os.getenv("RENDER_WORKER_API") or "").strip()
+    tok = _get_active_worker_token() or (os.getenv("RENDER_WORKER_API") or "").strip()
     if not tok:
         return True
     auth = (request.headers.get("authorization") or "").strip()
-    cand = auth[7:].strip() if auth.lower().startswith("bearer ") else (request.query_params.get("token") or "").strip()
+    cand = (
+        auth[7:].strip()
+        if auth.lower().startswith("bearer ")
+        else (request.query_params.get("token") or request.cookies.get("worker_logs_tok") or "").strip()
+    )
     if not cand:
         return False
     return hmac.compare_digest(cand, tok)
@@ -1449,8 +1416,58 @@ async def download_worker_logs_txt(request: Request):
     body = "\n".join(f"{r['timestamp']} [{r['source']}] {r['level']} {r['message']}" for r in rows)
     return PlainTextResponse(content=body, headers={"Content-Disposition": "attachment; filename=worker_logs.txt", "Cache-Control": "no-store"})
 
+@app.get("/api/logs/download")
+async def api_worker_logs_download(request: Request, keep: int = 0):
+    if not _check_worker_logs_auth(request):
+        return JSONResponse({"ok": False, "service": WORKER_NAME, "detail": "Unauthorized"}, status_code=401)
+    snapshot = list(_WORKER_LOGS_RING)
+    drained = 0
+    if keep != 1 and snapshot:
+        # Remove ONLY the exact entries included in this download (new concurrent entries stay!)
+        snap_ids = {id(item) for item in snapshot}
+        remaining = [x for x in list(_WORKER_LOGS_RING) if id(x) not in snap_ids]
+        _WORKER_LOGS_RING.clear()
+        _WORKER_LOGS_RING.extend(remaining)
+        drained = len(snapshot)
+    return JSONResponse(
+        {
+            "ok": True,
+            "service": WORKER_NAME,
+            "total_logs": len(snapshot),
+            "drained": drained,
+            "logs": snapshot,
+        },
+        headers={
+            "Content-Disposition": f'attachment; filename="{WORKER_NAME}_logs.json"',
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "X-Logs-Drained": str(drained),
+        },
+    )
+
+
+@app.post("/api/logs/config")
+async def api_worker_logs_config(request: Request, payload: Dict[str, Any]):
+    _verify_trackly_caller(request)
+    if "logs_enabled" in payload:
+        globals()["WORKER_LOGS_ENABLED"] = bool(payload["logs_enabled"])
+        if not globals()["WORKER_LOGS_ENABLED"]:
+            _WORKER_LOG_QUEUE.clear()
+    new_url = str(payload.get("logs_url") or "").strip()
+    if new_url.startswith(("http://", "https://")):
+        globals()["_TRACKLY_LOGS_URL"] = new_url
+    logger.info("[LOGS-CONFIG] updated enabled=%s forward_url=%s", bool(globals().get("WORKER_LOGS_ENABLED", True)), bool(globals().get("_TRACKLY_LOGS_URL")))
+    return JSONResponse({
+        "ok": True,
+        "service": WORKER_NAME,
+        "logs_enabled": bool(globals().get("WORKER_LOGS_ENABLED", True)),
+        "forwarding_configured": bool(globals().get("_TRACKLY_LOGS_URL")),
+    })
+
+
 @app.get("/logs")
+@app.get("/logs/")
 @app.get("/Logs")
+@app.get("/Logs/")
 async def worker_live_logs_page(request: Request, format: str = "", level: str = "ALL", search: str = "", limit: int = 800):
     accept = (request.headers.get("accept") or "").lower()
     wants_json = format.lower() == "json" or ("application/json" in accept and "text/html" not in accept)
@@ -1491,7 +1508,14 @@ async def stats(request: Request):
 @app.post("/api/capture")
 async def capture(request: Request, payload: Dict[str, Any]):
     _verify_trackly_caller(request)
-    # Worker Discord logs run 100% independently on exact wall-clock slots (never overridden by Trackly payloads)
+    if isinstance(payload, dict):
+        if "logs_enabled" in payload:
+            globals()["WORKER_LOGS_ENABLED"] = bool(payload.get("logs_enabled"))
+            if not globals()["WORKER_LOGS_ENABLED"]:
+                _WORKER_LOG_QUEUE.clear()
+        _dyn_lurl = str(payload.get("logs_url") or "").strip()
+        if _dyn_lurl.startswith(("http://", "https://")) and not globals().get("_TRACKLY_LOGS_URL"):
+            globals()["_TRACKLY_LOGS_URL"] = _dyn_lurl
     _req_orig = (request.headers.get("x-trackly-origin") or request.headers.get("origin") or "direct").strip()
     logger.info("[REQ-IN] /api/capture origin=%s url=%s vp=%s full=%s hf_bucket=%s ram=%.1fMB", _req_orig, str(payload.get("url") or "")[:90], payload.get("viewport", "mobile"), bool(payload.get("full_page", True)), payload.get("hf_bucket") or HF_BUCKET, _get_container_ram_mb())
     url = await _validate_url(str(payload.get("url") or ""))

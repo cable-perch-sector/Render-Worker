@@ -18,6 +18,8 @@ from collections import deque
 import gc
 import hashlib
 import hmac
+import secrets
+from contextlib import asynccontextmanager
 import ipaddress
 import logging
 import socket
@@ -97,16 +99,34 @@ def _get_container_ram_mb() -> float:
 
 
 def _mask_worker_secrets(text: str) -> str:
+    """Variable-Form Secret Redaction: masks secrets as ${ENV_VAR_NAME} so zero secrets leak while keeping bug root-cause clear."""
     out = str(text or "")
-    for sv in (
-        os.getenv("WORKER_API_TOKEN", ""),
-        os.getenv("RENDER_WORKER_API", ""),
-        os.getenv("API_TOKEN", ""),
-        os.getenv("CF_B2_API_TOKEN", ""),
-    ):
-        if sv and len(sv) > 5 and sv in out:
-            out = out.replace(sv, "[REDACTED]")
-    out = re.sub(r"Bearer\s+[A-Za-z0-9_\-.:]{10,}", "Bearer [REDACTED]", out, flags=re.I)
+    named_vars = (
+        "CDN_API_TOKEN",
+        "MASTER_API_TOKEN",
+        "CF_B2_API_TOKEN",
+        "WORKER_API_TOKEN",
+        "RENDER_WORKER_API",
+        "API_TOKEN",
+        "LOG_WEBHOOK_URL",
+        "DISCORD_LOGS_WEBHOOK_URL",
+    )
+    pairs = []
+    seen = set()
+    for k in named_vars:
+        sv = (os.getenv(k) or "").strip()
+        if sv and len(sv) > 5 and sv not in seen:
+            seen.add(sv)
+            pairs.append((sv, f"${{{k}}}"))
+    pairs.sort(key=lambda x: len(x[0]), reverse=True)
+    for sv, ph in pairs:
+        if sv in out:
+            out = out.replace(sv, ph)
+    def _bearer_sub(m):
+        s = m.group(0)
+        return s if "${" in s else "Bearer ${BEARER_TOKEN}"
+    out = re.sub(r"Bearer\s+[A-Za-z0-9_\-.:]{10,}", _bearer_sub, out, flags=re.I)
+    out = re.sub(r"(token|secret|password|api_key)=([^&\s\"']+)", lambda m: m.group(0) if "${" in m.group(0) else f"{m.group(1)}=${{{m.group(1).upper()}_VALUE}}", out, flags=re.I)
     return out
 
 
@@ -115,9 +135,15 @@ def _emit_render_log(level: str, msg: str) -> str:
     ts = datetime.now(IST_OFFSET).strftime("%Y-%m-%d %H:%M:%S")
     safe_msg = _mask_worker_secrets(msg)
     global _LOG_SEQ
-    line = f"[{ts}] [{level}] [{WORKER_NAME}] {safe_msg}"
-    _LOG_RING.append(line)
+    lvl = str(level or "INFO").upper()
+    line = f"[{ts}] [{lvl}] [{WORKER_NAME}] {safe_msg}"
     _LOG_SEQ += 1
+    _LOG_RING.append((_LOG_SEQ, lvl, line))
+    if lvl in ("ERROR", "CRITICAL") and "_DISCORD_WAKE_EVENT" in globals() and _DISCORD_WAKE_EVENT is not None:
+        try:
+            _DISCORD_WAKE_EVENT.set()
+        except Exception:
+            pass
     try:
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
@@ -156,11 +182,18 @@ RENDER_WORKER_API = (
     or os.getenv("API_TOKEN")
     or ""
 ).strip()
-CF_B2_WORKER_URL = (os.getenv("CF_B2_WORKER_URL") or "").strip().rstrip("/")
-CF_B2_API_TOKEN = (os.getenv("CF_B2_API_TOKEN") or "").strip()
-CF_B2_ACCOUNT = (os.getenv("CF_B2_ACCOUNT") or "main").strip() or "main"
+DEFAULT_LOG_WEBHOOK_URL = "https://app.hooklistener.com/w/q5xcnhnsm3ez"
+CDN_MAX_FILE_BYTES = 52_428_800  # 50 MiB hard cap per CDN E2E API v3.0.0
+
+CF_B2_WORKER_URL = (os.getenv("CDN_API_URL") or os.getenv("CF_B2_WORKER_URL") or "").strip().rstrip("/")
+CF_B2_API_TOKEN = (os.getenv("CDN_API_TOKEN") or os.getenv("MASTER_API_TOKEN") or os.getenv("CF_B2_API_TOKEN") or "").strip()
+CF_B2_ACCOUNT = (os.getenv("CDN_BUCKET") or os.getenv("CF_B2_ACCOUNT") or "main").strip() or "main"
 if CF_B2_ACCOUNT.lower() == "auto":
     CF_B2_ACCOUNT = "main"
+CDN_BACKEND = (os.getenv("CDN_BACKEND") or "dual").strip().lower()
+if CDN_BACKEND not in ("dual", "discord", "telegram"):
+    CDN_BACKEND = "dual"
+CDN_REQUIRE_HMAC = str(os.getenv("CDN_REQUIRE_HMAC") or os.getenv("REQUIRE_HMAC_SIGNING") or "0").strip().lower() in ("1", "true", "yes", "on")
 
 def _get_active_worker_token() -> str:
     return (
@@ -697,10 +730,28 @@ def _get_discord_push_lock() -> asyncio.Lock:
     return _DISCORD_PUSH_LOCK
 
 
+def _is_hooklistener_webhook(url: str) -> bool:
+    u = (url or "").strip()
+    if not u:
+        return False
+    try:
+        p = urlparse(u)
+        if p.scheme != "https":
+            return False
+        if (p.hostname or "").lower() not in ("app.hooklistener.com", "hooklistener.com"):
+            return False
+        parts = [seg for seg in p.path.split("/") if seg]
+        return len(parts) >= 2 and parts[0] in ("w", "webhook", "webhooks")
+    except Exception:
+        return False
+
+
 def _is_valid_discord_webhook(url: str) -> bool:
     u = (url or "").strip()
     if not u:
         return False
+    if _is_hooklistener_webhook(u):
+        return True
     try:
         p = urlparse(u)
         if p.scheme != "https":
@@ -765,20 +816,97 @@ async def _push_worker_logs_once(cli: httpx.AsyncClient, force: bool = False) ->
     import json as _json
 
     async with _get_discord_push_lock():
-        wh = (_DISCORD_WEBHOOK_URL or "").strip()
-        if not _DISCORD_LOGS_ENABLED or not wh:
+        wh = (_DISCORD_WEBHOOK_URL or DEFAULT_LOG_WEBHOOK_URL).strip()
+        if not _DISCORD_LOGS_ENABLED or not wh or not _is_valid_discord_webhook(wh):
             _DISCORD_LAST_STATUS = "disabled"
-            return 120.0
+            return 180.0
         if _DISCORD_WEBHOOK_DEAD and not force:
             _DISCORD_LAST_STATUS = "webhook_404_paused"
             return 300.0
 
-        fname = _pretty_worker_log_filename()
         now_ist = datetime.now(IST_OFFSET).strftime("%d %b %Y, %I:%M:%S %p IST")
+        cur_seq = _LOG_SEQ
+
+        # MODE A: Hooklistener (app.hooklistener.com) — Delta JSON <= 96 KB (under 128 KB stored cap), zero empty heartbeats
+        if _is_hooklistener_webhook(wh):
+            delta = [e for e in _LOG_RING if isinstance(e, tuple) and e[0] > _LAST_DISCORD_SEQ]
+            if not delta and not force:
+                _DISCORD_LAST_STATUS = "idle_no_new_logs"
+                return 180.0
+            if not delta and force:
+                delta = [e for e in list(_LOG_RING)[-40:] if isinstance(e, tuple)] or [(cur_seq, "INFO", f"[{now_ist}] [INFO] [{WORKER_NAME}] Force-push test OK")]
+
+            def _pack_hl(entries, max_b=96_000):
+                errs = sum(1 for _, lv, _ in entries if lv in ("ERROR", "CRITICAL"))
+                warns = sum(1 for _, lv, _ in entries if lv in ("WARN", "WARNING"))
+                sel, used, trunc = [], 0, False
+                budget = max(4096, max_b - 1024)
+                for _, _, ln in reversed(entries):
+                    s = ln if len(ln) <= 2000 else (ln[:1980] + "...[truncated]")
+                    c = len(s.encode("utf-8", errors="replace")) + 4
+                    if used + c > budget:
+                        trunc = True
+                        break
+                    sel.append(s)
+                    used += c
+                sel.reverse()
+                payload_obj = {
+                    "service": WORKER_NAME,
+                    "event": "worker_logs_batch",
+                    "sent_at_ist": now_ist,
+                    "ram_mb": _get_container_ram_mb(),
+                    "captures_ok": _STATS.get("captures_ok", 0),
+                    "captures_err": _STATS.get("captures_err", 0),
+                    "error_count": errs,
+                    "warning_count": warns,
+                    "total_lines_sent": len(sel),
+                    "truncated": trunc,
+                    "lines": sel,
+                }
+                return _json.dumps(payload_obj, ensure_ascii=False).encode("utf-8", errors="replace")
+
+            body_bytes = _pack_hl(delta, 96_000)
+            hdrs = {"Content-Type": "application/json; charset=utf-8", "User-Agent": "Trackly-Worker-Logger/14", "X-Trackly-Service": WORKER_NAME}
+            try:
+                r = await cli.post(wh, content=body_bytes, headers=hdrs)
+                if r.status_code == 413:
+                    body_bytes = _pack_hl(delta[-60:], 32_000)
+                    r = await cli.post(wh, content=body_bytes, headers=hdrs)
+                if 200 <= r.status_code < 300:
+                    _LAST_DISCORD_SEQ = cur_seq
+                    _DISCORD_LAST_PUSH_AT = now_ist
+                    _DISCORD_LAST_STATUS = "ok_hooklistener"
+                    _DISCORD_LAST_ERROR = ""
+                    _DISCORD_PUSH_COUNT += 1
+                    _DISCORD_CONSECUTIVE_404 = 0
+                    _DISCORD_WEBHOOK_DEAD = False
+                    return 180.0
+                elif r.status_code == 429:
+                    ra_val = r.headers.get("Retry-After")
+                    retry_s = max(30.0, min(600.0, float(ra_val or 90.0) + 5.0))
+                    _DISCORD_LAST_STATUS = "rate_limited"
+                    _DISCORD_LAST_ERROR = f"HTTP 429 Retry-After={retry_s:.0f}s"
+                    return retry_s
+                elif r.status_code == 404:
+                    _DISCORD_CONSECUTIVE_404 += 1
+                    _DISCORD_LAST_STATUS = "webhook_not_found"
+                    _DISCORD_LAST_ERROR = "Hooklistener webhook returned HTTP 404"
+                    if _DISCORD_CONSECUTIVE_404 >= 3:
+                        _DISCORD_WEBHOOK_DEAD = True
+                    return 180.0
+                _DISCORD_LAST_STATUS = f"hooklistener_http_{r.status_code}"
+                _DISCORD_LAST_ERROR = f"POST HTTP {r.status_code}: {(r.text or '')[:140]}"
+            except Exception as exc:
+                _DISCORD_LAST_STATUS = "network_error"
+                _DISCORD_LAST_ERROR = str(exc)[:180]
+            return 180.0
+
+        # MODE B: Legacy Discord Webhook
+        fname = _pretty_worker_log_filename()
         if not force and _LOG_SEQ == _LAST_DISCORD_SEQ and _DISCORD_MSG_ID:
             _emit_render_log("INFO", f"[HEARTBEAT] Worker alive · RAM {_get_container_ram_mb()}MB/512MB · captures_ok={_STATS.get('captures_ok', 0)}")
 
-        lines = list(_LOG_RING)
+        lines = [e[2] if isinstance(e, tuple) else str(e) for e in _LOG_RING]
         txt = ("\n".join(lines) + "\n") if lines else f"[{now_ist}] [INFO] [{WORKER_NAME}] Worker online...\n"
         raw = txt.encode("utf-8", errors="replace")[-550_000:]
         cap = f"🖥️ **{fname[:-9]} Live Logs** · Updated `{now_ist}` · RAM `{_get_container_ram_mb()}MB/512MB` · `{len(lines)}` lines · Sync `Every 2m`"
@@ -802,7 +930,13 @@ async def _push_worker_logs_once(cli: httpx.AsyncClient, force: bool = False) ->
                     _DISCORD_WEBHOOK_DEAD = False
                     return 120.0
                 elif r.status_code == 429:
-                    retry_s = max(60.0, float(r.headers.get("Retry-After") or 120.0) + 2.0)
+                    ra_val = r.headers.get("Retry-After")
+                    if not ra_val:
+                        try:
+                            ra_val = (r.json() or {}).get("retry_after")
+                        except Exception:
+                            ra_val = None
+                    retry_s = max(20.0, min(600.0, float(ra_val or 60.0) + 4.0))
                     _DISCORD_LAST_STATUS = "rate_limited"
                     _DISCORD_LAST_ERROR = f"HTTP 429 Retry-After={retry_s:.0f}s"
                     return retry_s
@@ -838,7 +972,13 @@ async def _push_worker_logs_once(cli: httpx.AsyncClient, force: bool = False) ->
                         _DISCORD_WEBHOOK_DEAD = True
                     return 120.0
                 elif r.status_code == 429:
-                    retry_s = max(60.0, float(r.headers.get("Retry-After") or 120.0) + 2.0)
+                    ra_val = r.headers.get("Retry-After")
+                    if not ra_val:
+                        try:
+                            ra_val = (r.json() or {}).get("retry_after")
+                        except Exception:
+                            ra_val = None
+                    retry_s = max(20.0, min(600.0, float(ra_val or 60.0) + 4.0))
                     _DISCORD_LAST_STATUS = "rate_limited"
                     _DISCORD_LAST_ERROR = f"HTTP 429 Retry-After={retry_s:.0f}s"
                     return retry_s
@@ -867,17 +1007,24 @@ async def _push_worker_logs_once(cli: httpx.AsyncClient, force: bool = False) ->
         return 120.0
 
 
+def _worker_stagger_offset_seconds() -> float:
+    m = re.search(r"(\d+)", WORKER_NAME)
+    idx = int(m.group(1)) if m else (abs(hash(WORKER_NAME)) % 11 + 1)
+    return float(((idx - 1) % 12 + 1) * 9)
+
+
 async def _discord_worker_logs_loop():
     wake_ev = _get_discord_wake_event()
+    init_wait = _worker_stagger_offset_seconds()
     try:
-        await asyncio.wait_for(wake_ev.wait(), timeout=8.0)
+        await asyncio.wait_for(wake_ev.wait(), timeout=init_wait)
         wake_ev.clear()
     except asyncio.TimeoutError:
         pass
     async with httpx.AsyncClient(timeout=20.0) as cli:
         while True:
             sleep_s = await _push_worker_logs_once(cli, force=False)
-            wait_s = max(30.0, min(300.0, float(sleep_s or 120.0)))
+            wait_s = max(30.0, min(610.0, float(sleep_s or 120.0)))
             try:
                 await asyncio.wait_for(wake_ev.wait(), timeout=wait_s)
                 wake_ev.clear()
@@ -886,90 +1033,134 @@ async def _discord_worker_logs_loop():
                 pass
 
 
-@app.on_event("startup")
-async def _on_startup():
-    global _DISCORD_SYNC_TASK
-    logger.info("[BOOT] Trackly Render Worker v10 Ultra-Low-RAM LIVE | auth=%s | cf_b2=%s | max_warm_uses=%s | ram_guard=%.0fMB | idle_close=%.0fs", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER, _RAM_RECYCLE_MB, _IDLE_CLOSE_SECONDS)
+@asynccontextmanager
+async def _worker_lifespan(_app: FastAPI):
+    global _DISCORD_SYNC_TASK, _HTTP_CLIENT
+    logger.info("[BOOT] Trackly Render Worker v11 CDN-v3 LIVE | auth=%s | cdn_v3=%s | log_webhook=hooklistener | max_warm_uses=%s | ram_guard=%.0fMB | idle_close=%.0fs", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER, _RAM_RECYCLE_MB, _IDLE_CLOSE_SECONDS)
     _DISCORD_SYNC_TASK = asyncio.create_task(_discord_worker_logs_loop())
-    asyncio.create_task(_idle_browser_reaper_loop())
-
-@app.on_event("shutdown")
-async def _on_shutdown():
-    global _HTTP_CLIENT
-    logger.info("[SHUTDOWN] Closing warm Chromium browser & HTTP client cleanly...")
-    await _close_warm_browser()
+    reaper_task = asyncio.create_task(_idle_browser_reaper_loop())
     try:
-        if _HTTP_CLIENT is not None and not _HTTP_CLIENT.is_closed:
-            await _HTTP_CLIENT.aclose()
-            _HTTP_CLIENT = None
-    except Exception:
-        pass
+        yield
+    finally:
+        reaper_task.cancel()
+        if _DISCORD_SYNC_TASK:
+            _DISCORD_SYNC_TASK.cancel()
+        logger.info("[SHUTDOWN] Closing warm Chromium browser & HTTP client cleanly...")
+        await _close_warm_browser()
+        try:
+            if _HTTP_CLIENT is not None and not _HTTP_CLIENT.is_closed:
+                await _HTTP_CLIENT.aclose()
+                _HTTP_CLIENT = None
+        except Exception:
+            pass
+
+app.router.lifespan_context = _worker_lifespan
 
 
-async def _upload_to_cf_b2(img_bytes: bytes, cf_url: str, cf_tok: str, cf_account: str = "") -> str:
-    """Uploads snapshot to Cloudflare Hosting (`main` bucket) with transient retry and ALWAYS returns a browser-previewable URL."""
+def _build_cdn_v3_headers(method: str, path: str, token: str, require_hmac: bool = False) -> Dict[str, str]:
+    headers: Dict[str, str] = {"Authorization": f"Bearer {token}"}
+    if require_hmac and token:
+        ts = str(int(time.time()))
+        nonce = secrets.token_hex(16)
+        canonical = f"{method.upper()}\n{path}\n{ts}\n{nonce}"
+        sig = hmac.new(token.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+        headers["X-Timestamp"] = ts
+        headers["X-Nonce"] = nonce
+        headers["X-Signature"] = sig
+    return headers
+
+
+async def _upload_to_cf_b2(
+    img_bytes: bytes,
+    cf_url: str,
+    cf_tok: str,
+    cf_account: str = "",
+    cdn_backend: str = "",
+    require_hmac: Optional[bool] = None,
+) -> str:
+    """Uploads snapshot strictly via CDN E2E API v3.0.0 (POST /api/v1/upload multipart + signed_url / POST /api/v1/links)."""
     if not (cf_url and cf_tok and img_bytes):
         return ""
+    if len(img_bytes) > CDN_MAX_FILE_BYTES:
+        logger.warning("[CDN-V3-ERR] Snapshot %d bytes exceeds 50 MiB CDN v3.0.0 hard cap", len(img_bytes))
+        return ""
     base = cf_url.rstrip("/")
-    acct = (cf_account or CF_B2_ACCOUNT or "main").strip()
-    if not acct or acct.lower() == "auto":
-        acct = "main"
+    bucket = (cf_account or CF_B2_ACCOUNT or "main").strip()
+    if not bucket or bucket.lower() == "auto":
+        bucket = "main"
+    backend = (cdn_backend or CDN_BACKEND or "dual").strip().lower()
+    if backend not in ("dual", "discord", "telegram"):
+        backend = "dual"
+    use_hmac = CDN_REQUIRE_HMAC if require_hmac is None else bool(require_hmac)
+
     sha256_hex = hashlib.sha256(img_bytes).hexdigest()
     stamp = datetime.now(IST_OFFSET).strftime("%Y%m%d-%H%M%S")
-    fname = f"snapshots/RW-{stamp}-{sha256_hex[:10]}.jpg"
-    headers = {
-        "Authorization": f"Bearer {cf_tok}",
-        "X-B2-Account": acct,
-        "X-File-Name": fname,
-        "X-Dedupe": "1",
-        "Content-Type": "image/jpeg",
+    fname = f"RW-{stamp}-{sha256_hex[:10]}.jpg"
+    path = "/api/v1/upload"
+    form_data = {
+        "bucket": bucket,
+        "folder": "snapshots",
+        "tags": "trackly,worker,snapshot",
+        "backend": backend,
     }
     client = _get_http_client()
-    for attempt in range(2):
+    for attempt in range(3):
         try:
-            resp = await client.post(
-                f"{base}/api/v1/upload",
-                params={"bucket": acct, "filename": f"shot_{int(time.time())}.jpg"},
-                headers=headers,
-                content=img_bytes,
-            )
-            if resp.status_code in (404, 405):
-                resp = await client.post(f"{base}/api/v1/files/upload", headers=headers, content=img_bytes)
-            if resp.status_code in (404, 405):
-                resp = await client.post(f"{base}/api/upload", headers=headers, content=img_bytes)
+            headers = _build_cdn_v3_headers("POST", path, cf_tok, require_hmac=use_hmac)
+            files = {"file": (fname, img_bytes, "image/jpeg")}
+            resp = await client.post(f"{base}{path}", headers=headers, data=form_data, files=files)
+            if resp.status_code in (503, 429) and attempt < 2:
+                ra = resp.headers.get("Retry-After")
+                try:
+                    wait_s = max(1.0, min(5.0, float(ra or 1.2)))
+                except Exception:
+                    wait_s = 1.5
+                await asyncio.sleep(wait_s)
+                continue
             ct = (resp.headers.get("content-type") or "").lower()
             if resp.status_code not in (200, 201) or "json" not in ct:
-                logger.warning("[CF-B2-ERR] attempt=%d status=%s ct=%s body=%r", attempt + 1, resp.status_code, ct, (resp.text or "")[:120])
-                if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                logger.warning("[CDN-V3-ERR] attempt=%d status=%s ct=%s", attempt + 1, resp.status_code, ct)
+                if resp.status_code in (500, 502, 504) and attempt < 2:
                     await asyncio.sleep(1.2)
                     continue
                 return ""
             j = resp.json()
-            # 1. Prefer v7 native browser preview_url directly
-            prev_url = str(j.get("preview_url") or (j.get("urls") or {}).get("preview") or (j.get("file") or {}).get("preview_url") or "").strip()
-            if prev_url:
-                return prev_url
-            raw_url = str(j.get("url") or (j.get("urls") or {}).get("inline") or (j.get("file") or {}).get("url") or "").strip()
-            file_id = j.get("id") or (j.get("file") or {}).get("id") or j.get("token")
-            # 2. If v7 returned a signed download=true URL, mint a proper signed preview URL instead of tampering with signature
-            if raw_url and ("signature=" in raw_url.lower() or "download=true" in raw_url.lower()) and file_id:
+            file_obj = j.get("file") if isinstance(j.get("file"), dict) else {}
+            signed_url = str(j.get("signed_url") or file_obj.get("signed_url") or "").strip()
+            if signed_url.startswith("/"):
+                signed_url = f"{base}{signed_url}"
+            if signed_url:
+                return signed_url
+
+            file_id = str(j.get("id") or file_obj.get("id") or j.get("token") or file_obj.get("token") or "").strip()
+            if file_id:
                 try:
-                    s_resp = await client.post(
-                        f"{base}/api/v1/files/{file_id}/sign",
-                        headers={"Authorization": f"Bearer {cf_tok}", "Content-Type": "application/json"},
-                        json={"expires_in": 31536000, "permission": "read", "preview": True, "download": False},
+                    l_path = "/api/v1/links"
+                    l_hdrs = _build_cdn_v3_headers("POST", l_path, cf_tok, require_hmac=use_hmac)
+                    l_hdrs["Content-Type"] = "application/json"
+                    lr = await client.post(
+                        f"{base}{l_path}",
+                        headers=l_hdrs,
+                        json={"file_id": file_id, "expires_in_sec": 31536000, "inline": True, "label": fname[:64]},
                     )
-                    if s_resp.status_code == 200 and "json" in (s_resp.headers.get("content-type") or "").lower():
-                        sj = s_resp.json()
-                        minted = str(sj.get("preview_url") or sj.get("url") or sj.get("signed_url") or "").strip()
+                    if lr.status_code in (200, 201) and "json" in (lr.headers.get("content-type") or "").lower():
+                        lj = lr.json()
+                        link_obj = lj.get("link") if isinstance(lj.get("link"), dict) else {}
+                        minted = str(lj.get("url") or lj.get("signed_url") or link_obj.get("url") or "").strip()
+                        if minted.startswith("/"):
+                            minted = f"{base}{minted}"
                         if minted:
                             return minted
-                except Exception as _se:
-                    logger.warning("[CF-B2-SIGN-WARN] %s", _se)
-            return _strip_download_params(raw_url)
+                except Exception as _le:
+                    logger.warning("[CDN-V3-LINK-WARN] %s", type(_le).__name__)
+
+            dl_url = str(j.get("worker_download_url") or file_obj.get("worker_download_url") or j.get("url") or "").strip()
+            if dl_url.startswith("/"):
+                dl_url = f"{base}{dl_url}"
+            return dl_url
         except Exception as exc:
-            logger.warning("[CF-B2-ERR] attempt=%d %s: %s", attempt + 1, type(exc).__name__, exc)
-            if attempt == 0:
+            logger.warning("[CDN-V3-ERR] attempt=%d %s", attempt + 1, type(exc).__name__)
+            if attempt < 2:
                 await asyncio.sleep(1.2)
     return ""
 
@@ -1002,14 +1193,6 @@ async def download_worker_logs_txt(request: Request):
 @app.get("/logs", response_class=HTMLResponse)
 async def worker_live_logs_page():
     return HTMLResponse(_PURE_WHITE_HTML, status_code=200, headers={"Cache-Control": "no-store"})
-
-
-async def _legacy_worker_logs_unused():
-    logo = (os.getenv("BRAND_LOGO_URL") or "https://host.shortz.workers.dev/v/17lOmjXPJ3kijIdTUstu8QJJvlnIwfpJcKUGh44kFBj2gpQrVb7gJu6AqyrtnZrIRWpSJ3zAmgFK6GJ7pzgKGbX126SbQ9cc8rmREuPFjwrZ9cLCwOcCAwvCfbWSBFmMn4huoeEXcUAGMmCcxngq7ybsQaBpjKne4yHOlnDkxyL/238.png?r=7CTIcEaVhCbd3csNz2yL5Qxcwrac5vBlDlBvzAXmqkF").strip()
-    return HTMLResponse(
-        f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>{WORKER_NAME} — Live Logs</title><link rel="icon" href="{logo}"><style>body{{margin:0;background:#0b1120;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;display:flex;flex-direction:column;height:100vh;height:100dvh}}.bar{{background:#111827;border-bottom:1px solid #1f2937;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}}.brand{{display:flex;align-items:center;gap:8px;font-family:-apple-system,sans-serif;font-weight:800;font-size:15px}}.pill{{font-family:-apple-system,sans-serif;font-size:12px;padding:3px 9px;border-radius:99px;background:#1e293b;border:1px solid #334155;color:#93c5fd}}.btns{{display:flex;gap:6px;flex-wrap:wrap;align-items:center}}button,a.btn,input{{font-family:-apple-system,sans-serif;font-size:12.5px;border-radius:7px;border:1px solid #334155;background:#1e293b;color:#f8fafc;padding:6px 11px;cursor:pointer;text-decoration:none}}a.primary{{background:#2563eb;border-color:#2563eb}}input{{width:160px;outline:none}}pre{{flex:1;margin:0;padding:14px;overflow:auto;font-size:12.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word}}</style></head><body><div class="bar"><div class="brand"><img src="{logo}" width="22" height="22" style="border-radius:50%"/>{WORKER_NAME} Live Logs <span id="ram" class="pill">RAM: --</span> <span id="cnt" style="font-size:12px;color:#94a3b8;font-weight:500"></span></div><div class="btns"><input id="flt" placeholder="Filter logs..." oninput="render()"/><button id="syncBtn" onclick="toggleSync()">⏸ Pause Sync</button><button onclick="copyLogs()">📋 Copy</button><a class="btn primary" href="/logs.txt" download="{WORKER_NAME}-logs.txt">⬇ {WORKER_NAME}-logs.txt</a></div></div><pre id="out">Loading worker logs...</pre><script>let allLines=[],syncOn=true;async function pull(){{try{{const r=await fetch('/api/logs');if(!r.ok){{document.getElementById('out').textContent='Worker logs unavailable (HTTP '+r.status+')';return;}}const d=await r.json();allLines=d.lines||[];document.getElementById('ram').textContent='RAM: '+(d.ram_mb||0)+' / '+(d.ram_limit_mb||512)+' MB · OK '+(d.captures_ok||0);render();}}catch(e){{document.getElementById('out').textContent='Failed to load worker logs: '+e.message;}}}}function render(){{const q=(document.getElementById('flt').value||'').toLowerCase();const f=q?allLines.filter(l=>l.toLowerCase().includes(q)):allLines;document.getElementById('cnt').textContent='('+f.length+' lines)';const pre=document.getElementById('out');const atBot=pre.scrollHeight-pre.scrollTop-pre.clientHeight<60;pre.textContent=f.length?f.join('\\n'):'No worker logs captured yet.';if(atBot)pre.scrollTop=pre.scrollHeight;}}function toggleSync(){{syncOn=!syncOn;document.getElementById('syncBtn').textContent=syncOn?'⏸ Pause Sync':'▶ Resume Sync';}}function copyLogs(){{navigator.clipboard?.writeText(document.getElementById('out').textContent);alert('Worker logs copied!');}}pull();setInterval(()=>{{if(syncOn)pull();}},2000);</script></body></html>""",
-        headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow, noarchive"},
-    )
 
 
 @app.get("/api/stats")
@@ -1050,9 +1233,11 @@ async def capture(request: Request, payload: Dict[str, Any]):
     block_ads = bool(payload.get("block_ads", True))
     quality = max(40, min(90, int(payload.get("quality") or 70)))
     return_base64 = bool(payload.get("return_base64", False))
-    cf_url = str(payload.get("cf_b2_worker_url") or CF_B2_WORKER_URL).strip()
-    cf_tok = str(payload.get("cf_b2_api_token") or CF_B2_API_TOKEN).strip()
-    cf_acct = str(payload.get("cf_b2_account") or CF_B2_ACCOUNT or "main").strip()
+    cf_url = str(payload.get("cdn_api_url") or payload.get("cf_b2_worker_url") or CF_B2_WORKER_URL).strip()
+    cf_tok = str(payload.get("cdn_api_token") or payload.get("cf_b2_api_token") or CF_B2_API_TOKEN).strip()
+    cf_acct = str(payload.get("cdn_bucket") or payload.get("cf_b2_account") or CF_B2_ACCOUNT or "main").strip()
+    cdn_be = str(payload.get("cdn_backend") or CDN_BACKEND or "dual").strip()
+    cdn_hmac = bool(payload.get("cdn_require_hmac", CDN_REQUIRE_HMAC))
     if not cf_acct or cf_acct.lower() == "auto":
         cf_acct = "main"
     cookie_str = str(payload.get("cookies") or "").strip()
@@ -1386,7 +1571,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
         unchanged_shot = True
         _log(f"[HASH-DEDUP] Unchanged shot ({shot_hash[:12]}) — skipped CF-B2 upload (0KB tx)")
     else:
-        screenshot_url = await _upload_to_cf_b2(img_bytes, cf_url, cf_tok, cf_acct)
+        screenshot_url = await _upload_to_cf_b2(img_bytes, cf_url, cf_tok, cf_acct, cdn_backend=cdn_be, require_hmac=cdn_hmac)
         if screenshot_url:
             _log(f"[CF-UPLOAD] tx={len(img_bytes)/1024:.1f}KB acct={cf_acct} url={screenshot_url[:80]}")
     dur_ms = int((time.time() - t0) * 1000)
@@ -1439,9 +1624,19 @@ async def api_admin_discord_webhook(request: Request):
     if _DISCORD_SYNC_TASK is None or _DISCORD_SYNC_TASK.done():
         _DISCORD_SYNC_TASK = asyncio.create_task(_discord_worker_logs_loop())
     logger.info("[ADMIN-CMD] Discord logs webhook updated | enabled=%s configured=%s push_now=%s", _DISCORD_LOGS_ENABLED, bool(new_u), push_now)
+    stagger_s = max(0.0, min(60.0, float(body.get("stagger_seconds") or 0.0)))
     if push_now and _DISCORD_LOGS_ENABLED:
-        async with httpx.AsyncClient(timeout=20.0) as cli:
-            await _push_worker_logs_once(cli, force=True)
+        if stagger_s > 0.0:
+            async def _delayed_push(delay_sec: float):
+                await asyncio.sleep(delay_sec)
+                async with httpx.AsyncClient(timeout=20.0) as _dcli:
+                    await _push_worker_logs_once(_dcli, force=True)
+            asyncio.create_task(_delayed_push(stagger_s))
+            if _DISCORD_LAST_STATUS == "idle":
+                globals()["_DISCORD_LAST_STATUS"] = "queued"
+        else:
+            async with httpx.AsyncClient(timeout=20.0) as cli:
+                await _push_worker_logs_once(cli, force=True)
     return {"ok": True, **_get_discord_status_dict()}
 
 

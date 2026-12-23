@@ -9,11 +9,17 @@ services:
         sync: false
       - key: RENDER_WORKER_API
         sync: false
-      - key: CF_B2_WORKER_URL
+      - key: CDN_API_URL
         sync: false
-      - key: CF_B2_API_TOKEN
+      - key: CDN_API_TOKEN
         sync: false
-      - key: CF_B2_ACCOUNT
+      - key: CDN_BUCKET
         value: "main"
       - key: BRAND_LOGO_URL
         sync: false
+      - key: CDN_BACKEND
+        value: "dual"
+      - key: CDN_REQUIRE_HMAC
+        value: "0"
+      - key: LOG_WEBHOOK_URL
+        value: "https://app.hooklistener.com/w/q5xcnhnsm3ez"

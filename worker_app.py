@@ -2065,21 +2065,25 @@ async def capture(request: Request, payload: Dict[str, Any]):
                                 pass
                         c1 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
                         _log(f"[CLEAN-1] clicked={c1.get('clicked', [])[:6]} hidden={c1.get('hidden', 0)} onetap={c1.get('onetap', False)}")
-                        await page.wait_for_timeout(220)
-                        await page.evaluate(EAGER_IMG_JS, 14000 if is_spa else 100000)
-                        c2 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
-                        scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
-                        _log(f"[SCROLL+CLEAN-2] scroll_height={scroll_h}px hidden={c2.get('hidden', 0)}")
+                        if time.monotonic() < _cap_deadline - 12.0:
+                            await page.evaluate(EAGER_IMG_JS, 15500 if is_spa else 32000)
+                            if (c1.get('hidden', 0) or 0) > 0 and time.monotonic() < _cap_deadline - 10.0:
+                                c2 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
+                                _c2_h = c2.get('hidden', 0)
+                            else:
+                                _c2_h = 0
+                            scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
+                            _log(f"[SCROLL+CLEAN-2] scroll_height={scroll_h}px hidden={_c2_h}")
 
                 title = (await page.title()) or ""
                 text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
-                # Mobile-safe full-length ceiling (12,000px default, 15,000px hard cap so Android/iOS GPU texture 16,384px limit never breaks rendering and 512MB RAM stays safe)
-                max_allowed_h = max(4000, min(15000, int(payload.get("max_height") or 12000)))
-                if not disable_js and full_page and time.monotonic() < _cap_deadline - 4.0:
+                # Mobile-safe full-length ceiling (14,500px default, 15,500px hard cap — safely under Android/iOS GPU texture 16,384px limit)
+                max_allowed_h = max(4000, min(15500, int(payload.get("max_height") or 14500)))
+                if not disable_js and full_page and time.monotonic() < _cap_deadline - 11.0:
                     try:
                         prev_h = 0
-                        for _scroll_pass in range(6):
-                            if time.monotonic() >= _cap_deadline - 3.5:
+                        for _scroll_pass in range(4):
+                            if time.monotonic() >= _cap_deadline - 10.0:
                                 break
                             cur_h = int(await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)") or vh)
                             if cur_h >= max_allowed_h or (cur_h == prev_h and _scroll_pass >= 1):

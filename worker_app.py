@@ -350,7 +350,55 @@ LOW_MEM_CHROMIUM_ARGS = [
     "--aggressive-cache-discard",
     "--disable-accelerated-2d-canvas",
     "--disable-canvas-aa",
+    "--font-render-hinting=none",
 ]
+
+FAST_SCREENSHOT_CSS = """
+*, *::before, *::after {
+  animation-duration: 0s !important;
+  animation-delay: 0s !important;
+  transition-duration: 0s !important;
+  transition-delay: 0s !important;
+  scroll-behavior: auto !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+"""
+
+_LOCATION_PROFILES = {
+    "india": ("en-IN", "Asia/Kolkata"),
+    "mumbai": ("en-IN", "Asia/Kolkata"),
+    "bangalore": ("en-IN", "Asia/Kolkata"),
+    "delhi": ("en-IN", "Asia/Kolkata"),
+    "us": ("en-US", "America/New_York"),
+    "usa": ("en-US", "America/New_York"),
+    "united states": ("en-US", "America/New_York"),
+    "virginia": ("en-US", "America/New_York"),
+    "oregon": ("en-US", "America/Los_Angeles"),
+    "california": ("en-US", "America/Los_Angeles"),
+    "uk": ("en-GB", "Europe/London"),
+    "london": ("en-GB", "Europe/London"),
+    "united kingdom": ("en-GB", "Europe/London"),
+    "europe": ("en-GB", "Europe/Berlin"),
+    "germany": ("de-DE", "Europe/Berlin"),
+    "frankfurt": ("de-DE", "Europe/Berlin"),
+    "singapore": ("en-SG", "Asia/Singapore"),
+    "japan": ("ja-JP", "Asia/Tokyo"),
+    "tokyo": ("ja-JP", "Asia/Tokyo"),
+    "australia": ("en-AU", "Australia/Sydney"),
+    "sydney": ("en-AU", "Australia/Sydney"),
+    "canada": ("en-CA", "America/Toronto"),
+}
+
+def _resolve_location_profile(loc_raw: str) -> Tuple[str, str]:
+    s = (loc_raw or "").strip().lower()
+    if not s or s == "auto":
+        return ("en-US", "Asia/Kolkata")
+    for k, prof in _LOCATION_PROFILES.items():
+        if k in s:
+            return prof
+    return ("en-US", "Asia/Kolkata")
+
 
 STEALTH_INIT_JS = r"""
 (() => {
@@ -1786,6 +1834,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     "Sec-CH-UA-Platform": '"Android"' if mobile else '"Windows"',
                     "Accept-Language": "en-US,en;q=0.9",
                 }
+                _ctx_locale, _ctx_tz = _resolve_location_profile(str(payload.get("location") or payload.get("check_from") or "Auto"))
                 context = await browser.new_context(
                     viewport={"width": vw, "height": vh},
                     device_scale_factor=1.0,
@@ -1794,8 +1843,8 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     java_script_enabled=not disable_js,
                     user_agent=ua,
                     extra_http_headers=ch_headers,
-                    locale="en-US",
-                    timezone_id="Asia/Kolkata",
+                    locale=_ctx_locale,
+                    timezone_id=_ctx_tz,
                 )
                 await context.add_init_script(STEALTH_INIT_JS)
 
@@ -2086,10 +2135,10 @@ async def capture(request: Request, payload: Dict[str, Any]):
                             if time.monotonic() >= _cap_deadline - 10.0:
                                 break
                             cur_h = int(await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)") or vh)
-                            if cur_h >= max_allowed_h or (cur_h == prev_h and _scroll_pass >= 1):
+                            if cur_h >= 28000 or (cur_h == prev_h and _scroll_pass >= 1):
                                 break
                             prev_h = cur_h
-                            await page.evaluate("(y) => window.scrollTo(0, y)", min(cur_h, max_allowed_h))
+                            await page.evaluate("(y) => window.scrollTo(0, y)", min(cur_h, 28000))
                             await page.wait_for_timeout(150)
                         await page.evaluate("() => window.scrollTo(0, 0)")
                         await page.wait_for_timeout(120)
@@ -2100,18 +2149,91 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     min(quality, 40) if doc_h_raw > 20000
                     else (min(quality, 46) if doc_h_raw > 12000 else (min(quality, 56) if doc_h_raw > 5000 else min(quality, 70)))
                 )
-                shot_kwargs: Dict[str, Any] = {"type": "jpeg", "quality": eff_quality}
+                shot_kwargs: Dict[str, Any] = {
+                    "type": "jpeg",
+                    "quality": eff_quality,
+                    "scale": "css",
+                    "animations": "disabled",
+                    "caret": "hide",
+                    "style": FAST_SCREENSHOT_CSS,
+                }
                 captured_h = doc_h_raw
                 truncated = False
                 if full_page:
                     shot_kwargs["full_page"] = True
                     if doc_h_raw > max_allowed_h:
-                        shot_kwargs["clip"] = {"x": 0, "y": 0, "width": vw, "height": max_allowed_h}
-                        captured_h = max_allowed_h
-                        truncated = True
+                        # Capture 100% of ultra-tall pages (up to 32,000px) in slices & proportionally downscale to mobile-safe height!
+                        _target_total_h = min(doc_h_raw, 32000)
+                        _slice_h = min(max_allowed_h, 13000)
+                        _slices_imgs = []
+                        try:
+                            from PIL import Image as _PilImg
+                            import io as _io
+                            _y = 0
+                            _s_idx = 0
+                            while _y < _target_total_h and _s_idx < 3 and time.monotonic() < _cap_deadline - 4.0:
+                                _h = min(_slice_h, _target_total_h - _y)
+                                if _s_idx == 1 and not disable_js:
+                                    try:
+                                        await page.evaluate("""() => {
+                                            for (const el of document.querySelectorAll('*')) {
+                                                const cs = getComputedStyle(el);
+                                                if (cs.position === 'fixed' || cs.position === 'sticky') {
+                                                    el.dataset._rwOrigVis = el.style.visibility || '';
+                                                    el.style.visibility = 'hidden';
+                                                }
+                                            }
+                                        }""")
+                                    except Exception:
+                                        pass
+                                _sk = dict(shot_kwargs)
+                                _sk["clip"] = {"x": 0, "y": _y, "width": vw, "height": _h}
+                                _sb = await page.screenshot(**_sk)
+                                _slices_imgs.append(_PilImg.open(_io.BytesIO(_sb)).convert("RGB"))
+                                _y += _h
+                                _s_idx += 1
+                            if len(_slices_imgs) >= 2:
+                                _sw = _slices_imgs[0].width
+                                _sh = sum(im.height for im in _slices_imgs)
+                                _canvas = _PilImg.new("RGB", (_sw, _sh), (255, 255, 255))
+                                _cy = 0
+                                for im in _slices_imgs:
+                                    _canvas.paste(im, (0, _cy))
+                                    _cy += im.height
+                                    im.close()
+                                if _sh > max_allowed_h:
+                                    _ratio = max_allowed_h / float(_sh)
+                                    _nw = max(320, int(round(_sw * _ratio)))
+                                    _canvas = _canvas.resize((_nw, max_allowed_h), _PilImg.Resampling.LANCZOS)
+                                _buf = _io.BytesIO()
+                                _canvas.save(_buf, format="JPEG", quality=max(42, eff_quality), optimize=True)
+                                _canvas.close()
+                                img_bytes = _buf.getvalue()
+                                captured_h = _target_total_h
+                                truncated = doc_h_raw > 32000
+                            elif len(_slices_imgs) == 1:
+                                _buf = _io.BytesIO()
+                                _slices_imgs[0].save(_buf, format="JPEG", quality=eff_quality, optimize=True)
+                                _slices_imgs[0].close()
+                                img_bytes = _buf.getvalue()
+                                captured_h = min(doc_h_raw, _slice_h)
+                                truncated = doc_h_raw > _slice_h
+                            else:
+                                shot_kwargs["clip"] = {"x": 0, "y": 0, "width": vw, "height": max_allowed_h}
+                                img_bytes = await page.screenshot(**shot_kwargs)
+                                captured_h = max_allowed_h
+                                truncated = True
+                        except Exception as _st_exc:
+                            _log(f"[SLICE-FALLBACK] {_st_exc}")
+                            shot_kwargs["clip"] = {"x": 0, "y": 0, "width": vw, "height": max_allowed_h}
+                            img_bytes = await page.screenshot(**shot_kwargs)
+                            captured_h = max_allowed_h
+                            truncated = True
+                    else:
+                        img_bytes = await page.screenshot(**shot_kwargs)
                 else:
                     captured_h = vh
-                img_bytes = await page.screenshot(**shot_kwargs)
+                    img_bytes = await page.screenshot(**shot_kwargs)
                 # Anti-Splash-Screen Retry (e.g. 7.5KB Instagram "from Meta" splash screen)
                 if is_spa and len(img_bytes) < 13000:
                     _log(f"[SPLASH-RETRY] Tiny shot ({len(img_bytes)}B) on SPA — waiting 3.5s for hydration...")

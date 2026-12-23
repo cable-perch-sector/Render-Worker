@@ -178,6 +178,31 @@ _SESSION_TX_BYTES = 0
 # Independent per-worker live logs: always ON (no Trackly enable/disable needed)
 WORKER_LOGS_ENABLED = True
 app = FastAPI(title="Trackly Render Browser Worker", docs_url=None, redoc_url=None, openapi_url=None)
+
+# =============================================================================
+# STEALTH 404 MIDDLEWARE — Hide /, /logs, /api/logs*, /api/stats, /docs from public
+# Trackly internal calls (/api/capture, /api/admin/*, authenticated /health) continue normally.
+# =============================================================================
+@app.middleware("http")
+async def _stealth_404_public_paths(request: Request, call_next):
+    p = (request.url.path or "/").rstrip("/") or "/"
+    low_p = p.lower()
+    # Always hide docs/schema/root/logs/stats from unauthenticated public scanners
+    always_404 = (
+        low_p == "/"
+        or low_p in ("/logs", "/logs.txt", "/api/stats", "/docs", "/redoc", "/openapi.json")
+        or low_p.startswith("/api/logs")
+    )
+    if always_404:
+        # Allow authenticated Trackly internal caller only if explicitly opted in
+        if os.getenv("ALLOW_PUBLIC_WORKER_LOGS", "0") == "1":
+            return await call_next(request)
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    # Keep /health working for Render platform & Trackly health checks; block random unknown paths with 404
+    if low_p == "/health" or low_p == "/api/capture" or low_p.startswith("/api/admin/"):
+        return await call_next(request)
+    return JSONResponse(status_code=404, content={"detail": "Not Found"})
+
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
@@ -248,7 +273,7 @@ def _verify_trackly_caller(request: Request):
 _BROWSER_LOCK = asyncio.Semaphore(1)
 _PENDING_QUEUE = 0
 _MAX_PENDING_QUEUE = max(1, min(16, int(os.getenv("MAX_PENDING_QUEUE") or "4")))
-_CAPTURE_WATCHDOG_SEC = max(15.0, min(60.0, float(os.getenv("CAPTURE_WATCHDOG_SEC") or "35")))
+_CAPTURE_WATCHDOG_SEC = max(20.0, min(60.0, float(os.getenv("CAPTURE_WATCHDOG_SEC") or "45")))
 _DNS_SAFE_CACHE: Dict[str, Tuple[float, bool]] = {}
 _BG_TASKS: List[asyncio.Task] = []
 _START_MONO = time.time()
@@ -1320,6 +1345,17 @@ async def _upload_to_hf_s3(
     return "", "hf_upload_failed"
 
 
+
+def _is_waf_blocked_text(text: str, title: str = "") -> bool:
+    blob = f"{title or ''} {(text or '')[:1200]}".lower()
+    if "errors.edgesuite.net" in blob:
+        return True
+    if "access denied" in blob and ("don't have permission to access" in blob or "reference #18." in blob or "akamai" in blob):
+        return True
+    if "attention required! | cloudflare" in blob or "just a moment..." in blob:
+        return True
+    return False
+
 @app.get("/health")
 async def health():
     ram_mb = _get_container_ram_mb()
@@ -1683,7 +1719,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
                             "doubleclick", "googlesyndication", "adservice", "popads", "propellerads",
                             "google-analytics.com", "googletagmanager.com", "facebook.net/en_us/fbevents",
                             "chart.googleapis.com/chart?cht=qr", "api.qrserver.com/v1/create-qr-code",
-                            "quickchart.io/qr"
+                            "quickchart.io/qr", "collector.github.com", "alive.github.com", "api.github.com/_private", "sentry.io", "datadoghq", "newrelic.com", "segment.io", "mixpanel.com", "amplitude.com"
                         )) or route.request.resource_type in ("media", "font", "websocket", "eventsource") or (block_ads and any(td in (route.request.url or "").lower() for td in ("googletagmanager.com", "google-analytics.com", "doubleclick.net", "connect.facebook.net", "hotjar.com", "clarity.ms", "ads-twitter.com"))):
                             return await route.abort()
                     return await route.continue_()
@@ -1698,13 +1734,40 @@ async def capture(request: Request, payload: Dict[str, Any]):
                 if page.url and page.url.startswith(("http://", "https://")):
                     await _validate_url(page.url)
                 _log(f"[GOTO] status={resp.status if resp else 0} landed={page.url}")
+                try:
+                    _g_status = int(resp.status) if resp else 0
+                    _g_title = await page.title()
+                    _g_txt = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText.slice(0, 800) : ''")
+                    if _g_status == 403 or _is_waf_blocked_text(_g_txt, _g_title):
+                        _log(f"[WAF-DETECTED] status={_g_status} url={page.url} -> stealth retry")
+                        await page.set_extra_http_headers({
+                            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                            "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8,hi;q=0.7",
+                            "Sec-CH-UA": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+                            "Sec-CH-UA-Mobile": "?0",
+                            "Sec-CH-UA-Platform": '"Windows"',
+                            "Upgrade-Insecure-Requests": "1",
+                        })
+                        _retry_url = url
+                        if "://www." in _retry_url:
+                            _retry_url = _retry_url.replace("://www.", "://", 1)
+                        elif _retry_url.startswith("https://"):
+                            _retry_url = _retry_url.replace("https://", "https://www.", 1)
+                        if _retry_url != page.url:
+                            try:
+                                resp = await page.goto(_retry_url, wait_until="domcontentloaded", timeout=15000)
+                                _log(f"[WAF-RETRY] status={resp.status if resp else 0} landed={page.url}")
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
 
                 elapsed_wait = 0
                 step_ms = 850
                 user_wait_ms = max(0, min(int(wait_ms or 0), 20000))
-                min_wait = max(2200 if is_spa else 550, min(user_wait_ms, 15000))
-                max_wait = max(user_wait_ms, 12500) if is_spa else max(user_wait_ms, 1200)
-                target_scroll_steps = max(4, min(20, int(payload.get("scroll_pages") or (12 if is_spa else 4))))
+                min_wait = max(2200 if is_spa else (400 if is_fast_ssr else 550), min(user_wait_ms, 15000))
+                max_wait = max(user_wait_ms, 12500) if is_spa else (min(max(user_wait_ms, 1200), 2200) if is_fast_ssr else max(user_wait_ms, 1200))
+                target_scroll_steps = 0 if is_fast_ssr else max(4, min(20, int(payload.get("scroll_pages") or (12 if is_spa else 4))))
                 spa_max_height = 14000
                 ready_len = 0
                 splash_visible = False

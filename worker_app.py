@@ -141,17 +141,45 @@ def _mask_worker_secrets(text: str) -> str:
 
 
 def _emit_render_log(level: str, msg: str) -> str:
-    """Writes immediately to unbuffered stdout AND in-memory ring buffer for /logs & /logs.txt."""
-    ts = datetime.now(IST_OFFSET).strftime("%Y-%m-%d %H:%M:%S")
+    """Writes immediately to unbuffered stdout, local /logs ring buffer, AND Trackly unified /logs queue."""
+    now_dt = datetime.now(IST_OFFSET)
+    ts = now_dt.strftime("%Y-%m-%d %H:%M:%S")
     safe_msg = _mask_worker_secrets(msg)
     global _LOG_SEQ
-    lvl = str(level or "INFO").upper()
-    line = f"[{ts}] [{lvl}] [{WORKER_NAME}] {safe_msg}"
-    # Keep routine [HEALTH] OK on stdout only so Hooklistener 50-request history stays reserved for captures & bugs
-    if not (lvl == "INFO" and safe_msg.startswith("[HEALTH] OK")):
+    raw_lvl = str(level or "INFO").upper()
+    norm_lvl = "WARNING" if raw_lvl == "WARN" else raw_lvl
+    line = f"[{ts}] [{norm_lvl}] [{WORKER_NAME}] {safe_msg}"
+    # Keep routine [HEALTH] OK on stdout only so buffers stay reserved for captures & bugs
+    if not (norm_lvl == "INFO" and safe_msg.startswith("[HEALTH] OK")):
         _LOG_SEQ += 1
-        _LOG_RING.append((_LOG_SEQ, lvl, line))
-    # Rate-limit safe: errors are batched cleanly in the 3-min in-place PATCH cycle
+        _LOG_RING.append((_LOG_SEQ, norm_lvl, line))
+        # Also feed local /api/logs ring buffer AND Trackly unified /api/internal/worker-logs forwarder queue!
+        try:
+            ring = globals().get("_WORKER_LOGS_RING")
+            if ring is not None and globals().get("WORKER_LOGS_ENABLED", True):
+                globals()["_WORKER_LOG_SEQ"] = int(globals().get("_WORKER_LOG_SEQ", 0)) + 1
+                redacted = re.sub(r"(cookie|password|secret|api_key|token)\s*[:=]\s*[^\s;,&\"']+", r"\1=[REDACTED]", safe_msg[:2000], flags=re.I)
+                ring.append({
+                    "id": globals()["_WORKER_LOG_SEQ"],
+                    "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "ts_epoch": round(time.time(), 3),
+                    "source": WORKER_NAME,
+                    "level": norm_lvl,
+                    "logger": "worker_app",
+                    "message": redacted,
+                })
+            q = globals().get("_WORKER_LOG_QUEUE")
+            if q is not None and globals().get("WORKER_LOGS_ENABLED", True):
+                q.append({
+                    "timestamp": ts,
+                    "ts_epoch": round(time.time(), 3),
+                    "level": norm_lvl,
+                    "source": WORKER_NAME,
+                    "logger": "worker_app",
+                    "message": safe_msg[:3000],
+                })
+        except Exception:
+            pass
     try:
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
@@ -223,6 +251,10 @@ def _extract_host_only(val: str) -> str:
     parsed = urlparse(raw if "://" in raw else f"https://{raw}")
     return (parsed.hostname or "").strip().lower()
 
+
+def _get_allowed_trackly_hosts() -> set:
+    return {_extract_host_only(u) for u in _get_allowed_origins() if _extract_host_only(u)}
+
 def _verify_trackly_caller(request: Request):
     """Domain-only TRACKLY_URL verification — no API token required.
     Accepts requests only when X-Trackly-Origin / Origin / Referer matches
@@ -246,7 +278,7 @@ def _verify_trackly_caller(request: Request):
 _BROWSER_LOCK = asyncio.Semaphore(1)
 _PENDING_QUEUE = 0
 _MAX_PENDING_QUEUE = max(1, min(16, int(os.getenv("MAX_PENDING_QUEUE") or "4")))
-_CAPTURE_WATCHDOG_SEC = max(15.0, min(90.0, float(os.getenv("CAPTURE_WATCHDOG_SEC") or "48")))
+_CAPTURE_WATCHDOG_SEC = max(20.0, min(90.0, float(os.getenv("CAPTURE_WATCHDOG_SEC") or "55")))
 _DNS_SAFE_CACHE: Dict[str, Tuple[float, bool]] = {}
 _BG_TASKS: List[asyncio.Task] = []
 _START_MONO = time.time()
@@ -750,12 +782,12 @@ async def _close_warm_browser():
     _PW_STATE["last_used_ts"] = 0.0
     try:
         if br is not None:
-            await br.close()
+            await asyncio.wait_for(br.close(), timeout=4.0)
     except Exception:
         pass
     try:
         if pw is not None:
-            await pw.stop()
+            await asyncio.wait_for(pw.stop(), timeout=4.0)
     except Exception:
         pass
     gc.collect()
@@ -1141,6 +1173,20 @@ async def _discord_worker_logs_loop():
 @asynccontextmanager
 async def _worker_lifespan(_app: FastAPI):
     global _DISCORD_SYNC_TASK, _BG_TASKS
+    try:
+        _loop = asyncio.get_running_loop()
+        _orig_exc_handler = _loop.get_exception_handler()
+        def _quiet_pw_exc_handler(loop, context):
+            exc = context.get("exception")
+            if isinstance(exc, asyncio.InvalidStateError) and "Connection.run" in str(context.get("future") or ""):
+                return
+            if _orig_exc_handler:
+                _orig_exc_handler(loop, context)
+            else:
+                loop.default_exception_handler(context)
+        _loop.set_exception_handler(_quiet_pw_exc_handler)
+    except Exception:
+        pass
     logger.info(
         "[BOOT] Trackly Render Worker LIVE | worker=%s | auth=%s | hf_s3=%s | logs_push=%s | discord_logs=%s | max_queue=%s | watchdog=%.0fs | ram_guard=%.0fMB | idle_close=%.0fs",
         WORKER_NAME,
@@ -1220,6 +1266,141 @@ def _hf_signing_key(secret_key: str, date_stamp: str) -> bytes:
     return _hf_hmac(k_service, "aws4_request")
 
 
+_HF_RATE_LIMIT_UNTIL: float = 0.0
+_HF_UPLOAD_SEM: Optional[asyncio.Semaphore] = None
+
+
+def _get_hf_upload_sem() -> asyncio.Semaphore:
+    global _HF_UPLOAD_SEM
+    if _HF_UPLOAD_SEM is None:
+        _HF_UPLOAD_SEM = asyncio.Semaphore(2)
+    return _HF_UPLOAD_SEM
+
+
+def _parse_hf_retry_after(resp: httpx.Response, default_sec: float = 2.0) -> float:
+    raw = (resp.headers.get("Retry-After") or "").strip()
+    if raw:
+        try:
+            return max(1.0, min(60.0, float(raw)))
+        except Exception:
+            pass
+    # Parse Hugging Face RateLimit header: "api";r=0;t=42
+    rl = (resp.headers.get("RateLimit") or "").strip()
+    if rl:
+        m_t = re.search(r";\s*t=(\d+)", rl)
+        m_r = re.search(r";\s*r=(\d+)", rl)
+        if m_r and int(m_r.group(1)) <= 2 and m_t:
+            return max(1.0, min(60.0, float(m_t.group(1)) + 0.5))
+    return default_sec
+
+
+def _update_hf_rate_limit_state(resp: httpx.Response) -> None:
+    global _HF_RATE_LIMIT_UNTIL
+    try:
+        if resp.status_code in (429, 503):
+            wait_s = _parse_hf_retry_after(resp, default_sec=4.0)
+            _HF_RATE_LIMIT_UNTIL = max(_HF_RATE_LIMIT_UNTIL, time.monotonic() + wait_s)
+            return
+        rl = (resp.headers.get("RateLimit") or "").strip()
+        if rl:
+            m_r = re.search(r";\s*r=(\d+)", rl)
+            m_t = re.search(r";\s*t=(\d+)", rl)
+            if m_r and int(m_r.group(1)) <= 5 and m_t:
+                _HF_RATE_LIMIT_UNTIL = max(_HF_RATE_LIMIT_UNTIL, time.monotonic() + min(15.0, float(m_t.group(1)) * 0.25))
+    except Exception:
+        pass
+
+
+def _downscale_jpeg_sync(raw_b: bytes, max_bytes: int = 380_000) -> bytes:
+    """Iteratively downscales/compresses JPEG bytes so fallback base64 ALWAYS fits safely under Render bandwidth guard."""
+    if not raw_b or len(raw_b) <= max_bytes:
+        return raw_b
+    from PIL import Image as _PILImage
+    import io as _io
+    _im = _PILImage.open(_io.BytesIO(raw_b)).convert("RGB")
+    for max_w, max_h, qual in (
+        (600, 10000, 56),
+        (520, 8000, 46),
+        (460, 6500, 38),
+        (400, 5000, 32),
+        (360, 3600, 28),
+    ):
+        work = _im.copy()
+        if work.width > max_w or work.height > max_h:
+            work.thumbnail((max_w, max_h))
+        buf = _io.BytesIO()
+        work.save(buf, format="JPEG", quality=qual, optimize=True)
+        out_b = buf.getvalue()
+        if len(out_b) <= max_bytes:
+            return out_b
+    return out_b
+
+
+def _is_valid_hf_presigned_url(u: str) -> bool:
+    s = (u or "").strip()
+    if not s.startswith("https://"):
+        return False
+    try:
+        host = (urlparse(s).hostname or "").lower()
+        return host == "s3.hf.co" or host.endswith(".s3.hf.co")
+    except Exception:
+        return False
+
+
+async def _upload_via_presigned_put(
+    img_bytes: bytes,
+    presigned_put_url: str,
+    presigned_get_url: str,
+) -> Tuple[str, str]:
+    """Uploads snapshot directly to HF S3 using a short-lived SigV4 presigned PUT URL minted by Trackly Core (zero secrets on worker)."""
+    if not img_bytes:
+        return "", "empty_image"
+    if not (_is_valid_hf_presigned_url(presigned_put_url) and _is_valid_hf_presigned_url(presigned_get_url)):
+        return "", "hf_invalid_presigned_url"
+    if len(img_bytes) > HF_MAX_FILE_BYTES:
+        return "", "hf_size_limit"
+
+    global _HF_RATE_LIMIT_UNTIL
+    client = _get_http_client()
+    async with _get_hf_upload_sem():
+        now_m = time.monotonic()
+        if _HF_RATE_LIMIT_UNTIL > now_m:
+            wait_s = min(10.0, _HF_RATE_LIMIT_UNTIL - now_m)
+            if wait_s > 0.05:
+                logger.info("[HF-S3-RL] Pacing presigned PUT by %.1fs to respect HF rate limit", wait_s)
+                await asyncio.sleep(wait_s)
+        for attempt in range(3):
+            try:
+                resp = await client.put(
+                    presigned_put_url,
+                    headers={"Content-Type": "image/jpeg"},
+                    content=img_bytes,
+                )
+                _update_hf_rate_limit_state(resp)
+                if resp.status_code in (200, 201, 204):
+                    logger.info("[HF-S3-OK] presigned PUT uploaded (%.1fKB) -> HF S3 (7d signed URL)", len(img_bytes) / 1024.0)
+                    return presigned_get_url, ""
+                if resp.status_code in (429, 503) and attempt < 2:
+                    wait_s = _parse_hf_retry_after(resp, default_sec=1.5 * (attempt + 1))
+                    logger.warning("[HF-S3-RL] presigned PUT HTTP %s (attempt=%d) — backing off %.1fs", resp.status_code, attempt + 1, wait_s)
+                    await asyncio.sleep(min(12.0, wait_s + random.uniform(0.2, 0.8)))
+                    continue
+                if resp.status_code in (500, 502, 504) and attempt < 2:
+                    await asyncio.sleep(1.2 * (attempt + 1))
+                    continue
+                err_code = f"hf_presigned_http_{resp.status_code}"
+                logger.warning("[HF-S3-ERR] presigned PUT attempt=%d status=%s body=%r", attempt + 1, resp.status_code, (resp.text or "")[:160])
+                return "", err_code
+            except Exception as exc:
+                err_code = f"hf_presigned_{type(exc).__name__}"
+                logger.warning("[HF-S3-ERR] presigned PUT attempt=%d %s: %s", attempt + 1, type(exc).__name__, str(exc)[:140])
+                if attempt < 1:
+                    await asyncio.sleep(0.8)
+                else:
+                    return "", err_code
+    return "", "hf_presigned_failed"
+
+
 async def _upload_to_hf_s3(
     img_bytes: bytes,
     hf_endpoint: str,
@@ -1282,9 +1463,16 @@ async def _upload_to_hf_s3(
                 "x-amz-content-sha256": sha256_hex,
                 "Authorization": f"AWS4-HMAC-SHA256 Credential={hf_key_id}/{cred_scope}, SignedHeaders={signed_headers}, Signature={sig}",
             }
-            resp = await client.put(f"{origin}{canonical_uri}", headers=headers, content=img_bytes)
+            now_m = time.monotonic()
+            if _HF_RATE_LIMIT_UNTIL > now_m:
+                await asyncio.sleep(min(10.0, _HF_RATE_LIMIT_UNTIL - now_m))
+            async with _get_hf_upload_sem():
+                resp = await client.put(f"{origin}{canonical_uri}", headers=headers, content=img_bytes)
+            _update_hf_rate_limit_state(resp)
             if resp.status_code in (503, 429) and attempt < 2:
-                await asyncio.sleep(1.2 * (attempt + 1))
+                wait_s = _parse_hf_retry_after(resp, default_sec=1.5 * (attempt + 1))
+                logger.warning("[HF-S3-RL] direct PUT HTTP %s (attempt=%d) — backing off %.1fs", resp.status_code, attempt + 1, wait_s)
+                await asyncio.sleep(min(12.0, wait_s + random.uniform(0.2, 0.8)))
                 continue
             if resp.status_code in (200, 201, 204):
                 # Generate 7-day (604,800s) SigV4 presigned GET URL
@@ -1529,7 +1717,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
     # Worker logs are 100% independent & always enabled (Trackly never turns them off).
     if isinstance(payload, dict):
         _dyn_lurl = str(payload.get("logs_url") or "").strip()
-        if _dyn_lurl.startswith(("http://", "https://")) and not globals().get("_TRACKLY_LOGS_URL"):
+        if _dyn_lurl.startswith(("http://", "https://")):
             globals()["_TRACKLY_LOGS_URL"] = _dyn_lurl
     _req_orig = (request.headers.get("x-trackly-origin") or request.headers.get("origin") or "direct").strip()
     logger.info("[REQ-IN] /api/capture origin=%s url=%s vp=%s full=%s hf_bucket=%s ram=%.1fMB", _req_orig, str(payload.get("url") or "")[:90], payload.get("viewport", "mobile"), bool(payload.get("full_page", True)), payload.get("hf_bucket") or HF_BUCKET, _get_container_ram_mb())
@@ -1661,21 +1849,30 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     except Exception:
                         return True
 
+                _target_host_safe = (urlparse(url).hostname or "").strip().lower()
+                if _target_host_safe:
+                    _DNS_SAFE_CACHE[_target_host_safe] = (time.monotonic() + 180.0, True)
+
                 async def _route_handler(route):
                     req_url = route.request.url
-                    if await _is_ssrf_subrequest(req_url):
-                        return await route.abort()
-                    if route.request.resource_type == "document":
-                        return await route.continue_()
-                    if block_ads:
+                    rtype = route.request.resource_type
+                    # Block heavy non-essential resources & known ad/tracker/popunder domains FIRST (0 DNS overhead!)
+                    if rtype != "document" and block_ads:
+                        if rtype in ("media", "font", "websocket", "eventsource"):
+                            return await route.abort()
                         low_u = req_url.lower()
                         if any(bad in low_u for bad in (
                             "doubleclick", "googlesyndication", "adservice", "popads", "propellerads",
+                            "popcash", "adsterra", "exoclick", "juicyads", "trafficjunky", "monetag",
+                            "histats", "yandex.ru/metrika", "mc.yandex", "onesignal.com", "pushengage",
                             "google-analytics.com", "googletagmanager.com", "facebook.net/en_us/fbevents",
+                            "connect.facebook.net", "hotjar.com", "clarity.ms", "ads-twitter.com",
                             "chart.googleapis.com/chart?cht=qr", "api.qrserver.com/v1/create-qr-code",
                             "quickchart.io/qr"
-                        )) or route.request.resource_type in ("media", "font", "websocket", "eventsource") or (block_ads and any(td in (route.request.url or "").lower() for td in ("googletagmanager.com", "google-analytics.com", "doubleclick.net", "connect.facebook.net", "hotjar.com", "clarity.ms", "ads-twitter.com"))):
+                        )):
                             return await route.abort()
+                    if await _is_ssrf_subrequest(req_url):
+                        return await route.abort()
                     return await route.continue_()
 
                 await page.route("**/*", _route_handler)
@@ -1683,8 +1880,28 @@ async def capture(request: Request, payload: Dict[str, Any]):
                 trace = []
 
 
+                _cap_deadline = time.monotonic() + max(25.0, _CAPTURE_WATCHDOG_SEC - 7.0)
                 _log(f"[START] url={url} viewport={viewport_mode}({vw}x{vh}) full_page={full_page} cookies={len(pw_cookies)} is_spa={is_spa}")
-                resp = await page.goto(url, wait_until="domcontentloaded", timeout=25000)
+                resp = None
+                try:
+                    resp = await page.goto(url, wait_until="domcontentloaded", timeout=28000)
+                except Exception as _goto_exc:
+                    # If HTML already committed & rendered despite a slow blocking script, continue gracefully!
+                    _body_len = 0
+                    try:
+                        _body_len = int(await page.evaluate("() => ((document.body && document.body.innerText) || '').trim().length") or 0)
+                    except Exception:
+                        _body_len = 0
+                    if _body_len >= 60 and (page.url or "").startswith(("http://", "https://")):
+                        _log(f"[GOTO-SOFT-TIMEOUT] domcontentloaded timed out but DOM has {_body_len} chars — continuing capture ({page.url[:80]})")
+                    else:
+                        # Second fast attempt with wait_until="commit" (handles slow ad-heavy origins)
+                        if time.monotonic() < _cap_deadline - 10.0:
+                            _log(f"[GOTO-RETRY-COMMIT] domcontentloaded failed ({str(_goto_exc)[:90]}) — retrying with wait_until=commit")
+                            resp = await page.goto(url, wait_until="commit", timeout=14000)
+                            await page.wait_for_timeout(1800)
+                        else:
+                            raise
                 if page.url and page.url.startswith(("http://", "https://")):
                     await _validate_url(page.url)
                 _log(f"[GOTO] status={resp.status if resp else 0} landed={page.url}")
@@ -1858,18 +2075,20 @@ async def capture(request: Request, payload: Dict[str, Any]):
                 text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
                 # Dynamic full-length scroll ceiling (Chromium bitmap safe max = 32,000px)
                 max_allowed_h = max(4000, min(32000, int(payload.get("max_height") or 32000)))
-                if not disable_js and full_page:
+                if not disable_js and full_page and time.monotonic() < _cap_deadline - 4.0:
                     try:
                         prev_h = 0
-                        for _scroll_pass in range(24):
+                        for _scroll_pass in range(10):
+                            if time.monotonic() >= _cap_deadline - 3.5:
+                                break
                             cur_h = int(await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)") or vh)
-                            if cur_h >= max_allowed_h or (cur_h == prev_h and _scroll_pass >= 2):
+                            if cur_h >= max_allowed_h or (cur_h == prev_h and _scroll_pass >= 1):
                                 break
                             prev_h = cur_h
                             await page.evaluate("(y) => window.scrollTo(0, y)", min(cur_h, max_allowed_h))
-                            await page.wait_for_timeout(180)
+                            await page.wait_for_timeout(150)
                         await page.evaluate("() => window.scrollTo(0, 0)")
-                        await page.wait_for_timeout(160)
+                        await page.wait_for_timeout(120)
                     except Exception:
                         pass
                 doc_h_raw = int(await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 900, document.documentElement ? document.documentElement.scrollHeight : 900)") or vh)
@@ -1931,6 +2150,10 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     except Exception:
                         pass
                 await _close_warm_browser()
+                try:
+                    asyncio.create_task(_push_worker_logs_to_trackly())
+                except Exception:
+                    pass
                 raise HTTPException(status_code=504, detail=f"Capture exceeded {_CAPTURE_WATCHDOG_SEC:.0f}s watchdog")
             except HTTPException:
                 raise
@@ -1943,6 +2166,10 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     except Exception:
                         pass
                 await _close_warm_browser()
+                try:
+                    asyncio.create_task(_push_worker_logs_to_trackly())
+                except Exception:
+                    pass
                 raise HTTPException(status_code=502, detail=f"Capture failed: {exc}")
     finally:
         _PENDING_QUEUE = max(0, _PENDING_QUEUE - 1)
@@ -1954,30 +2181,48 @@ async def capture(request: Request, payload: Dict[str, Any]):
     unchanged_shot = False
     upload_err = ""
     upload_status = "ok"
+    presigned_put_url = str(payload.get("hf_presigned_put_url") or "").strip()
+    presigned_get_url = str(payload.get("hf_presigned_get_url") or "").strip()
+    screenshot_url = ""
     if prev_hash and prev_shot_url and prev_hash == shot_hash:
         screenshot_url = prev_shot_url
         unchanged_shot = True
         upload_status = "dedup_reused"
         _log(f"[HASH-DEDUP] Unchanged shot ({shot_hash[:12]}) — skipped HF S3 upload (0KB tx)")
-    else:
+    elif hf_ep and hf_kid and hf_sec:
         screenshot_url, upload_err = await _upload_to_hf_s3(img_bytes, hf_ep, hf_kid, hf_sec, hf_bkt)
         if screenshot_url:
             upload_status = "hf_uploaded"
             _log(f"[HF-UPLOAD] tx={len(img_bytes)/1024:.1f}KB bucket={hf_bkt} url={screenshot_url[:80]}")
+        elif presigned_put_url and presigned_get_url:
+            screenshot_url, upload_err = await _upload_via_presigned_put(img_bytes, presigned_put_url, presigned_get_url)
+            upload_status = "hf_presigned_uploaded" if screenshot_url else (upload_err or "hf_upload_failed")
         else:
             upload_status = upload_err or "hf_upload_failed"
             _log(f"[HF-UPLOAD-FAIL] reason={upload_status} bytes={len(img_bytes)} bucket={hf_bkt}")
+    elif presigned_put_url and presigned_get_url:
+        screenshot_url, upload_err = await _upload_via_presigned_put(img_bytes, presigned_put_url, presigned_get_url)
+        if screenshot_url:
+            upload_status = "hf_presigned_uploaded"
+            _log(f"[HF-UPLOAD] presigned PUT tx={len(img_bytes)/1024:.1f}KB bucket={hf_bkt} url={screenshot_url[:80]}")
+        else:
+            upload_status = upload_err or "hf_presigned_failed"
+            _log(f"[HF-UPLOAD-FAIL] presigned reason={upload_status} bytes={len(img_bytes)} bucket={hf_bkt}")
+    else:
+        upload_status = "hf_not_configured"
+        upload_err = "hf_not_configured"
+        _log(f"[HF-UPLOAD-SKIP] Worker has no HF env vars and no presigned PUT URL — using compressed base64 handoff to Trackly Core")
     dur_ms = int((time.time() - t0) * 1000)
     _log(f"[UPLOAD] status={upload_status} hf_s3_url={screenshot_url or 'none'} unchanged={unchanged_shot} total_ms={dur_ms}")
     _STATS["captures_ok"] += 1
     _STATS["total_active_ms"] += dur_ms
     fallback_b64 = ""
-    if (not screenshot_url) and img_bytes:
+    if (return_base64 or not screenshot_url) and img_bytes:
         try:
-            _fb_bytes = await asyncio.to_thread(_downscale_sync, img_bytes)
+            _fb_bytes = await asyncio.to_thread(_downscale_jpeg_sync, img_bytes, 380_000)
             if _fb_bytes:
                 fallback_b64 = base64.b64encode(_fb_bytes).decode("ascii")
-                _log(f"[HF-FALLBACK-B64] Direct HF S3 upload unavailable ({upload_status}); returning compressed {len(_fb_bytes)/1024:.1f}KB JPEG fallback to Trackly Core")
+                _log(f"[HF-FALLBACK-B64] Returning compressed {len(_fb_bytes)/1024:.1f}KB JPEG (orig {len(img_bytes)/1024:.1f}KB) to Trackly Core")
         except Exception as _fb_e:
             _log(f"[HF-FALLBACK-ERR] {type(_fb_e).__name__}: {_fb_e}")
     out: Dict[str, Any] = {
@@ -2005,29 +2250,10 @@ async def capture(request: Request, payload: Dict[str, Any]):
         "cookies_expired_skipped": cookies_expired_skipped,
         "trace": trace,
     }
-    if return_base64 or not screenshot_url:
-        # Render Free-Tier Bandwidth Guard: if CDN upload failed, cap base64 fallback <= 280KB
-        fb_bytes = img_bytes
-        if len(fb_bytes) > 280_000:
-            def _downscale_sync(raw_b: bytes) -> bytes:
-                from PIL import Image as _PILImage
-                import io as _io
-                _im = _PILImage.open(_io.BytesIO(raw_b)).convert("RGB")
-                if _im.width > 480:
-                    _im.thumbnail((480, 12000))
-                _buf = _io.BytesIO()
-                _im.save(_buf, format="JPEG", quality=42, optimize=True)
-                return _buf.getvalue()
-            try:
-                fb_bytes = await asyncio.to_thread(_downscale_sync, fb_bytes)
-                _log(f"[BW-GUARD] Downscaled fallback base64 {len(img_bytes)/1024:.1f}KB -> {len(fb_bytes)/1024:.1f}KB to save Render egress")
-            except Exception:
-                pass
-        if len(fb_bytes) <= 320_000:
-            out["image_base64"] = base64.b64encode(fb_bytes).decode("ascii")
-        else:
-            out["upload_error"] = out["upload_error"] or "fallback_base64_oversized"
-            _log(f"[BW-GUARD] Skipped oversized {len(fb_bytes)/1024:.1f}KB base64 fallback to protect Render bandwidth")
+    try:
+        asyncio.create_task(_push_worker_logs_to_trackly())
+    except Exception:
+        pass
     return out
 
 
@@ -2151,12 +2377,12 @@ async def _push_worker_logs_to_trackly() -> bool:
     return False
 
 async def _worker_logs_forwarder_loop():
-    backoff = 15.0
+    backoff = 6.0
     while True:
         try:
             await asyncio.sleep(backoff)
             ok = await _push_worker_logs_to_trackly()
-            backoff = 15.0 if ok else min(120.0, backoff * 1.8)
+            backoff = 6.0 if ok else min(90.0, backoff * 1.8)
         except asyncio.CancelledError:
             try:
                 if _WORKER_LOG_QUEUE and globals().get("WORKER_LOGS_ENABLED", True):

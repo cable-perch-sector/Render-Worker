@@ -920,7 +920,11 @@ async def _push_worker_logs_once(cli: httpx.AsyncClient, force: bool = False) ->
                 else:
                     _DISCORD_LAST_STATUS = f"patch_http_{r.status_code}"
                     _DISCORD_LAST_ERROR = f"PATCH HTTP {r.status_code}: {(r.text or '')[:140]}"
-                    if r.status_code in (400, 405):
+                    try:
+                        sys.stderr.write(f"[discord_worker_logs] {_DISCORD_LAST_ERROR}\n")
+                    except Exception:
+                        pass
+                    if r.status_code in (400, 403, 405):
                         _DISCORD_MSG_ID = ""
                     else:
                         return _WORKER_SYNC_INTERVAL_SEC
@@ -995,28 +999,32 @@ def _seconds_until_next_wall_slot(period_sec: float = _WORKER_SYNC_INTERVAL_SEC,
 async def _discord_worker_logs_loop():
     wake_ev = _get_discord_wake_event()
     slot_off = _worker_stagger_offset_seconds()
-    init_wait = _seconds_until_next_wall_slot(_WORKER_SYNC_INTERVAL_SEC, slot_off, min_sleep=5.0)
-    logger.info("[LOG-SCHED] Independent Discord sync armed | slot=+%02d:%02ds every 3m | first_push_in=%.1fs", int(slot_off)//60, int(slot_off)%60, init_wait)
+    # Fast staggered boot push (Worker-1=+8s, Worker-2=+12s .. Worker-11=+48s) so Discord updates immediately with zero burst,
+    # then lock onto exact 180s wall-clock slot (:15s..:165s) forever!
+    m_idx = re.search(r"(\d+)", WORKER_NAME)
+    w_num = int(m_idx.group(1)) if m_idx else 1
+    boot_stagger = float(4 + ((w_num - 1) % 11 + 1) * 4)
+    logger.info("[LOG-SCHED] Independent Discord sync armed | boot_push_in=%.0fs | wall_slot=+%02d:%02ds every 3m", boot_stagger, int(slot_off)//60, int(slot_off)%60)
     try:
-        await asyncio.wait_for(wake_ev.wait(), timeout=init_wait)
+        await asyncio.wait_for(wake_ev.wait(), timeout=boot_stagger)
         wake_ev.clear()
     except asyncio.TimeoutError:
         pass
     async with httpx.AsyncClient(timeout=20.0) as cli:
+        await _push_worker_logs_once(cli, force=True)
         while True:
-            sleep_s = await _push_worker_logs_once(cli, force=False)
-            wall_wait = _seconds_until_next_wall_slot(_WORKER_SYNC_INTERVAL_SEC, slot_off, min_sleep=10.0)
+            wall_wait = _seconds_until_next_wall_slot(_WORKER_SYNC_INTERVAL_SEC, slot_off, min_sleep=15.0)
             if _WORKER_RATE_LIMIT_UNTIL > time.monotonic():
-                wait_s = max(wall_wait, float(sleep_s or _WORKER_SYNC_INTERVAL_SEC))
+                wait_s = max(wall_wait, _WORKER_RATE_LIMIT_UNTIL - time.monotonic())
             else:
                 wait_s = wall_wait
-            wait_s = max(10.0, min(610.0, wait_s))
+            wait_s = max(15.0, min(610.0, wait_s))
             try:
                 await asyncio.wait_for(wake_ev.wait(), timeout=wait_s)
                 wake_ev.clear()
                 await _push_worker_logs_once(cli, force=True)
             except asyncio.TimeoutError:
-                pass
+                await _push_worker_logs_once(cli, force=False)
 
 
 @app.on_event("startup")
@@ -1584,7 +1592,25 @@ async def capture(request: Request, payload: Dict[str, Any]):
         "trace": trace,
     }
     if return_base64 or not screenshot_url:
-        out["image_base64"] = base64.b64encode(img_bytes).decode("ascii")
+        # Render Free-Tier Bandwidth Guard: if CDN upload failed, cap base64 fallback <= 280KB
+        fb_bytes = img_bytes
+        if len(fb_bytes) > 280_000:
+            try:
+                from PIL import Image as _PILImage
+                import io as _io
+                _im = _PILImage.open(_io.BytesIO(fb_bytes)).convert("RGB")
+                if _im.width > 480:
+                    _im.thumbnail((480, 4200))
+                _buf = _io.BytesIO()
+                _im.save(_buf, format="JPEG", quality=42, optimize=True)
+                fb_bytes = _buf.getvalue()
+                _log(f"[BW-GUARD] Downscaled fallback base64 {len(img_bytes)/1024:.1f}KB -> {len(fb_bytes)/1024:.1f}KB to save Render egress")
+            except Exception:
+                pass
+        if len(fb_bytes) <= 320_000:
+            out["image_base64"] = base64.b64encode(fb_bytes).decode("ascii")
+        else:
+            _log(f"[BW-GUARD] Skipped oversized {len(fb_bytes)/1024:.1f}KB base64 fallback to protect Render bandwidth")
     return out
 
 

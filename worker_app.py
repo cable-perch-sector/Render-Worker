@@ -18,6 +18,7 @@ from collections import deque
 import gc
 import hashlib
 import hmac
+import random
 import secrets
 from contextlib import asynccontextmanager
 import ipaddress
@@ -101,6 +102,8 @@ def _get_container_ram_mb() -> float:
 def _mask_worker_secrets(text: str) -> str:
     """Variable-Form Secret Redaction: masks secrets as ${ENV_VAR_NAME} so zero secrets leak while keeping bug root-cause clear."""
     out = str(text or "")
+    if "DEFAULT_LOG_WEBHOOK_URL" in globals() and DEFAULT_LOG_WEBHOOK_URL and DEFAULT_LOG_WEBHOOK_URL in out:
+        out = out.replace(DEFAULT_LOG_WEBHOOK_URL, "${LOG_WEBHOOK_URL}")
     named_vars = (
         "CF_B2_API_TOKEN",
         "CDN_API_TOKEN",
@@ -141,11 +144,7 @@ def _emit_render_log(level: str, msg: str) -> str:
     if not (lvl == "INFO" and safe_msg.startswith("[HEALTH] OK")):
         _LOG_SEQ += 1
         _LOG_RING.append((_LOG_SEQ, lvl, line))
-    if lvl in ("ERROR", "CRITICAL") and "_DISCORD_WAKE_EVENT" in globals() and _DISCORD_WAKE_EVENT is not None:
-        try:
-            _DISCORD_WAKE_EVENT.set()
-        except Exception:
-            pass
+    # Rate-limit safe: errors are batched cleanly in the 3-min in-place PATCH cycle
     try:
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
@@ -184,7 +183,7 @@ RENDER_WORKER_API = (
     or os.getenv("API_TOKEN")
     or ""
 ).strip()
-DEFAULT_LOG_WEBHOOK_URL = "https://app.hooklistener.com/w/q5xcnhnsm3ez"
+DEFAULT_LOG_WEBHOOK_URL = "https://discord.com/api/webhooks/1585160246349791317/pXsxgAYNql38uhKI8N8PgmoRPO_8rvVqgD8sKGEWDVWLH-y0HEz65ejNwdvqGP9WElRO"
 CDN_MAX_FILE_BYTES = 52_428_800  # 50 MiB hard cap per CDN E2E API v3.0.0
 
 CF_B2_WORKER_URL = (os.getenv("CF_B2_WORKER_URL") or os.getenv("CDN_API_URL") or "").strip().rstrip("/")
@@ -806,117 +805,85 @@ def _get_discord_status_dict() -> Dict[str, Any]:
         "last_push_at": _DISCORD_LAST_PUSH_AT,
         "last_status": _DISCORD_LAST_STATUS,
         "last_error": _DISCORD_LAST_ERROR,
-        "interval_seconds": 120,
+        "interval_seconds": 180,
         "ram_mb": _get_container_ram_mb(),
         "loop_running": bool(_DISCORD_SYNC_TASK is not None and not _DISCORD_SYNC_TASK.done()),
     }
 
 
+_WORKER_SYNC_INTERVAL_SEC = max(60.0, min(600.0, float(os.getenv("LOG_WEBHOOK_INTERVAL_SEC") or "180")))
+_WORKER_MIN_PUSH_GAP_SEC = 45.0
+_WORKER_LAST_PUSH_MONO: float = 0.0
+_WORKER_RATE_LIMIT_UNTIL: float = 0.0
+
+
+def _parse_worker_discord_retry(resp: httpx.Response, default_sec: float = 60.0) -> float:
+    raw = resp.headers.get("Retry-After") or resp.headers.get("X-RateLimit-Reset-After")
+    if not raw:
+        try:
+            raw = (resp.json() or {}).get("retry_after")
+        except Exception:
+            raw = None
+    try:
+        val = float(raw) if raw is not None else default_sec
+        if val > 3600.0:
+            val = val / 1000.0
+    except Exception:
+        val = default_sec
+    return max(30.0, min(600.0, val + random.uniform(4.0, 9.0)))
+
+
+def _next_worker_delay_from_headers(resp: httpx.Response, base_sec: float) -> float:
+    try:
+        rem = resp.headers.get("X-RateLimit-Remaining")
+        ra = resp.headers.get("X-RateLimit-Reset-After")
+        if rem is not None and int(rem) <= 0 and ra:
+            return max(base_sec, float(ra) + 4.0)
+    except Exception:
+        pass
+    return base_sec
+
+
 async def _push_worker_logs_once(cli: httpx.AsyncClient, force: bool = False) -> float:
     global _LAST_DISCORD_SEQ, _DISCORD_MSG_ID, _DISCORD_WEBHOOK_DEAD, _DISCORD_CONSECUTIVE_404
     global _DISCORD_LAST_PUSH_AT, _DISCORD_LAST_STATUS, _DISCORD_LAST_ERROR, _DISCORD_PUSH_COUNT
+    global _WORKER_LAST_PUSH_MONO, _WORKER_RATE_LIMIT_UNTIL
     import json as _json
 
     async with _get_discord_push_lock():
+        now_m = time.monotonic()
+        if not force and _WORKER_RATE_LIMIT_UNTIL > now_m:
+            return max(20.0, _WORKER_RATE_LIMIT_UNTIL - now_m)
+        if not force and _WORKER_LAST_PUSH_MONO > 0 and (now_m - _WORKER_LAST_PUSH_MONO) < _WORKER_MIN_PUSH_GAP_SEC:
+            return max(15.0, _WORKER_MIN_PUSH_GAP_SEC - (now_m - _WORKER_LAST_PUSH_MONO))
+
         wh = (_DISCORD_WEBHOOK_URL or DEFAULT_LOG_WEBHOOK_URL).strip()
         if not _DISCORD_LOGS_ENABLED or not wh or not _is_valid_discord_webhook(wh):
             _DISCORD_LAST_STATUS = "disabled"
-            return 180.0
+            return _WORKER_SYNC_INTERVAL_SEC
         if _DISCORD_WEBHOOK_DEAD and not force:
             _DISCORD_LAST_STATUS = "webhook_404_paused"
             return 300.0
 
         now_ist = datetime.now(IST_OFFSET).strftime("%d %b %Y, %I:%M:%S %p IST")
         cur_seq = _LOG_SEQ
-
-        # MODE A: Hooklistener (app.hooklistener.com) — Delta JSON <= 96 KB (under 128 KB stored cap), zero empty heartbeats
-        if _is_hooklistener_webhook(wh):
-            delta = [e for e in _LOG_RING if isinstance(e, tuple) and e[0] > _LAST_DISCORD_SEQ]
-            if not delta and not force:
-                _DISCORD_LAST_STATUS = "idle_no_new_logs"
-                return 180.0
-            if not delta and force:
-                delta = [e for e in list(_LOG_RING)[-40:] if isinstance(e, tuple)] or [(cur_seq, "INFO", f"[{now_ist}] [INFO] [{WORKER_NAME}] Force-push test OK")]
-
-            def _pack_hl(entries, max_b=96_000):
-                errs = sum(1 for _, lv, _ in entries if lv in ("ERROR", "CRITICAL"))
-                warns = sum(1 for _, lv, _ in entries if lv in ("WARN", "WARNING"))
-                sel, used, trunc = [], 0, False
-                budget = max(4096, max_b - 1024)
-                for _, _, ln in reversed(entries):
-                    s = ln if len(ln) <= 2000 else (ln[:1980] + "...[truncated]")
-                    c = len(s.encode("utf-8", errors="replace")) + 4
-                    if used + c > budget:
-                        trunc = True
-                        break
-                    sel.append(s)
-                    used += c
-                sel.reverse()
-                payload_obj = {
-                    "service": WORKER_NAME,
-                    "event": "worker_logs_batch",
-                    "sent_at_ist": now_ist,
-                    "ram_mb": _get_container_ram_mb(),
-                    "captures_ok": _STATS.get("captures_ok", 0),
-                    "captures_err": _STATS.get("captures_err", 0),
-                    "error_count": errs,
-                    "warning_count": warns,
-                    "total_lines_sent": len(sel),
-                    "truncated": trunc,
-                    "lines": sel,
-                }
-                return _json.dumps(payload_obj, ensure_ascii=False).encode("utf-8", errors="replace")
-
-            body_bytes = _pack_hl(delta, 96_000)
-            hdrs = {"Content-Type": "application/json; charset=utf-8", "User-Agent": "Trackly-Worker-Logger/14", "X-Trackly-Service": WORKER_NAME}
-            try:
-                r = await cli.post(wh, content=body_bytes, headers=hdrs)
-                if r.status_code == 413:
-                    body_bytes = _pack_hl(delta[-60:], 32_000)
-                    r = await cli.post(wh, content=body_bytes, headers=hdrs)
-                if 200 <= r.status_code < 300:
-                    _LAST_DISCORD_SEQ = cur_seq
-                    _DISCORD_LAST_PUSH_AT = now_ist
-                    _DISCORD_LAST_STATUS = "ok_hooklistener"
-                    _DISCORD_LAST_ERROR = ""
-                    _DISCORD_PUSH_COUNT += 1
-                    _DISCORD_CONSECUTIVE_404 = 0
-                    _DISCORD_WEBHOOK_DEAD = False
-                    return 180.0
-                elif r.status_code == 429:
-                    ra_val = r.headers.get("Retry-After")
-                    retry_s = max(30.0, min(600.0, float(ra_val or 90.0) + 5.0))
-                    _DISCORD_LAST_STATUS = "rate_limited"
-                    _DISCORD_LAST_ERROR = f"HTTP 429 Retry-After={retry_s:.0f}s"
-                    return retry_s
-                elif r.status_code == 404:
-                    _DISCORD_CONSECUTIVE_404 += 1
-                    _DISCORD_LAST_STATUS = "webhook_not_found"
-                    _DISCORD_LAST_ERROR = "Hooklistener webhook returned HTTP 404"
-                    if _DISCORD_CONSECUTIVE_404 >= 3:
-                        _DISCORD_WEBHOOK_DEAD = True
-                    return 180.0
-                _DISCORD_LAST_STATUS = f"hooklistener_http_{r.status_code}"
-                _DISCORD_LAST_ERROR = f"POST HTTP {r.status_code}: {(r.text or '')[:140]}"
-            except Exception as exc:
-                _DISCORD_LAST_STATUS = "network_error"
-                _DISCORD_LAST_ERROR = str(exc)[:180]
-            return 180.0
-
-        # MODE B: Legacy Discord Webhook
         fname = _pretty_worker_log_filename()
-        if not force and _LOG_SEQ == _LAST_DISCORD_SEQ and _DISCORD_MSG_ID:
-            _emit_render_log("INFO", f"[HEARTBEAT] Worker alive · RAM {_get_container_ram_mb()}MB/512MB · captures_ok={_STATS.get('captures_ok', 0)}")
-
         lines = [e[2] if isinstance(e, tuple) else str(e) for e in _LOG_RING]
         txt = ("\n".join(lines) + "\n") if lines else f"[{now_ist}] [INFO] [{WORKER_NAME}] Worker online...\n"
         raw = txt.encode("utf-8", errors="replace")[-550_000:]
-        cap = f"🖥️ **{fname[:-9]} Live Logs** · Updated `{now_ist}` · RAM `{_get_container_ram_mb()}MB/512MB` · `{len(lines)}` lines · Sync `Every 2m`"
+        err_cnt = sum(1 for e in _LOG_RING if isinstance(e, tuple) and e[1] in ("ERROR", "CRITICAL"))
+        cap = (
+            f"🖥️ **{fname[:-9]} Live Logs** · Updated `{now_ist}` · RAM `{_get_container_ram_mb()}MB/512MB`"
+            f" · `{len(lines)}` lines"
+            + (f" · ⚠️ `{err_cnt}` errors" if err_cnt else "")
+            + " · Sync `Every 3m`"
+        )
         files = {"files[0]": (fname, raw, "text/plain; charset=utf-8")}
-        cur_seq = _LOG_SEQ
 
         try:
+            # 1. Single-file IN-PLACE PATCH (updates the exact same message & attachment every 3 mins)
             if _DISCORD_MSG_ID:
+                _WORKER_LAST_PUSH_MONO = time.monotonic()
                 r = await cli.patch(
                     f"{wh}/messages/{_DISCORD_MSG_ID}",
                     data={"payload_json": _json.dumps({"content": cap, "attachments": []})},
@@ -930,27 +897,22 @@ async def _push_worker_logs_once(cli: httpx.AsyncClient, force: bool = False) ->
                     _DISCORD_PUSH_COUNT += 1
                     _DISCORD_CONSECUTIVE_404 = 0
                     _DISCORD_WEBHOOK_DEAD = False
-                    return 120.0
+                    return _next_worker_delay_from_headers(r, _WORKER_SYNC_INTERVAL_SEC)
                 elif r.status_code == 429:
-                    ra_val = r.headers.get("Retry-After")
-                    if not ra_val:
-                        try:
-                            ra_val = (r.json() or {}).get("retry_after")
-                        except Exception:
-                            ra_val = None
-                    retry_s = max(20.0, min(600.0, float(ra_val or 60.0) + 4.0))
+                    retry_s = _parse_worker_discord_retry(r, 60.0)
+                    _WORKER_RATE_LIMIT_UNTIL = time.monotonic() + retry_s
                     _DISCORD_LAST_STATUS = "rate_limited"
                     _DISCORD_LAST_ERROR = f"HTTP 429 Retry-After={retry_s:.0f}s"
                     return retry_s
                 elif r.status_code == 404:
-                    pr = await cli.get(wh)
-                    if pr.status_code == 404:
+                    probe = await cli.get(wh)
+                    if probe.status_code == 404:
                         _DISCORD_CONSECUTIVE_404 += 1
                         _DISCORD_LAST_STATUS = "webhook_not_found"
-                        _DISCORD_LAST_ERROR = "Webhook returned HTTP 404 (invalid or deleted)"
+                        _DISCORD_LAST_ERROR = "Discord webhook returned HTTP 404"
                         if _DISCORD_CONSECUTIVE_404 >= 3:
                             _DISCORD_WEBHOOK_DEAD = True
-                        return 120.0
+                        return _WORKER_SYNC_INTERVAL_SEC
                     _DISCORD_MSG_ID = ""
                 else:
                     _DISCORD_LAST_STATUS = f"patch_http_{r.status_code}"
@@ -958,33 +920,30 @@ async def _push_worker_logs_once(cli: httpx.AsyncClient, force: bool = False) ->
                     if r.status_code in (400, 405):
                         _DISCORD_MSG_ID = ""
                     else:
-                        return 120.0
+                        return _WORKER_SYNC_INTERVAL_SEC
 
+            # 2. Initial create (only once per container boot, or if message was deleted)
             if not _DISCORD_MSG_ID:
+                _WORKER_LAST_PUSH_MONO = time.monotonic()
                 r = await cli.post(
                     f"{wh}?wait=true",
-                    data={"payload_json": _json.dumps({"content": cap, "username": fname[:-9]})},
+                    data={"payload_json": _json.dumps({"content": cap, "username": f"{fname[:-9]} Logs"})},
                     files=files,
                 )
                 if r.status_code == 404:
                     _DISCORD_CONSECUTIVE_404 += 1
                     _DISCORD_LAST_STATUS = "webhook_not_found"
-                    _DISCORD_LAST_ERROR = "Webhook POST returned HTTP 404 (invalid or deleted)"
+                    _DISCORD_LAST_ERROR = "Discord webhook POST returned HTTP 404"
                     if _DISCORD_CONSECUTIVE_404 >= 3:
                         _DISCORD_WEBHOOK_DEAD = True
-                    return 120.0
-                elif r.status_code == 429:
-                    ra_val = r.headers.get("Retry-After")
-                    if not ra_val:
-                        try:
-                            ra_val = (r.json() or {}).get("retry_after")
-                        except Exception:
-                            ra_val = None
-                    retry_s = max(20.0, min(600.0, float(ra_val or 60.0) + 4.0))
+                    return _WORKER_SYNC_INTERVAL_SEC
+                if r.status_code == 429:
+                    retry_s = _parse_worker_discord_retry(r, 60.0)
+                    _WORKER_RATE_LIMIT_UNTIL = time.monotonic() + retry_s
                     _DISCORD_LAST_STATUS = "rate_limited"
                     _DISCORD_LAST_ERROR = f"HTTP 429 Retry-After={retry_s:.0f}s"
                     return retry_s
-                elif r.status_code in (200, 201):
+                if r.status_code in (200, 201):
                     mid = str((r.json() or {}).get("id") or "").strip()
                     if mid:
                         _DISCORD_MSG_ID = mid
@@ -995,10 +954,9 @@ async def _push_worker_logs_once(cli: httpx.AsyncClient, force: bool = False) ->
                     _DISCORD_PUSH_COUNT += 1
                     _DISCORD_CONSECUTIVE_404 = 0
                     _DISCORD_WEBHOOK_DEAD = False
-                    return 120.0
-                else:
-                    _DISCORD_LAST_STATUS = f"post_http_{r.status_code}"
-                    _DISCORD_LAST_ERROR = f"POST HTTP {r.status_code}: {(r.text or '')[:140]}"
+                    return _next_worker_delay_from_headers(r, _WORKER_SYNC_INTERVAL_SEC)
+                _DISCORD_LAST_STATUS = f"post_http_{r.status_code}"
+                _DISCORD_LAST_ERROR = f"POST HTTP {r.status_code}: {(r.text or '')[:140]}"
         except Exception as exc:
             _DISCORD_LAST_STATUS = "network_error"
             _DISCORD_LAST_ERROR = str(exc)[:180]
@@ -1006,13 +964,13 @@ async def _push_worker_logs_once(cli: httpx.AsyncClient, force: bool = False) ->
                 sys.stderr.write(f"[discord_worker_logs] push error: {exc}\n")
             except Exception:
                 pass
-        return 120.0
+        return _WORKER_SYNC_INTERVAL_SEC
 
 
 def _worker_stagger_offset_seconds() -> float:
     m = re.search(r"(\d+)", WORKER_NAME)
     idx = int(m.group(1)) if m else (abs(hash(WORKER_NAME)) % 11 + 1)
-    return float(((idx - 1) % 12 + 1) * 9)
+    return float(((idx - 1) % 12 + 1) * 15)
 
 
 async def _discord_worker_logs_loop():
@@ -1026,7 +984,7 @@ async def _discord_worker_logs_loop():
     async with httpx.AsyncClient(timeout=20.0) as cli:
         while True:
             sleep_s = await _push_worker_logs_once(cli, force=False)
-            wait_s = max(30.0, min(610.0, float(sleep_s or 120.0)))
+            wait_s = max(45.0, min(610.0, float(sleep_s or _WORKER_SYNC_INTERVAL_SEC)))
             try:
                 await asyncio.wait_for(wake_ev.wait(), timeout=wait_s)
                 wake_ev.clear()
@@ -1038,7 +996,7 @@ async def _discord_worker_logs_loop():
 @asynccontextmanager
 async def _worker_lifespan(_app: FastAPI):
     global _DISCORD_SYNC_TASK, _HTTP_CLIENT
-    logger.info("[BOOT] Trackly Render Worker v11 CDN-v3 LIVE | auth=%s | cdn_v3=%s | log_webhook=hooklistener | max_warm_uses=%s | ram_guard=%.0fMB | idle_close=%.0fs", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER, _RAM_RECYCLE_MB, _IDLE_CLOSE_SECONDS)
+    logger.info("[BOOT] Trackly Render Worker v11 CDN-v3 LIVE | auth=%s | cdn_v3=%s | log_webhook=discord_3m_patch | max_warm_uses=%s | ram_guard=%.0fMB | idle_close=%.0fs", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER, _RAM_RECYCLE_MB, _IDLE_CLOSE_SECONDS)
     _DISCORD_SYNC_TASK = asyncio.create_task(_discord_worker_logs_loop())
     reaper_task = asyncio.create_task(_idle_browser_reaper_loop())
     try:

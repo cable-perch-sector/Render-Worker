@@ -1378,8 +1378,20 @@ def _filter_worker_logs(level: str = "ALL", search: str = "", limit: int = 800):
     return out[-cap:], len(items)
 
 def _check_worker_logs_auth(request: Request):
+    # Domain-only TRACKLY_URL allowlist (no API token required)
+    allowed_hosts = _get_allowed_trackly_hosts() if "_get_allowed_trackly_hosts" in globals() else set()
+    caller_raw = (
+        request.headers.get("x-trackly-origin")
+        or request.headers.get("origin")
+        or request.headers.get("referer")
+        or ""
+    ).strip()
+    caller_host = _extract_host_only(caller_raw) if (caller_raw and "_extract_host_only" in globals()) else ""
+    if allowed_hosts and caller_host and caller_host in allowed_hosts:
+        return True
     tok = _get_active_worker_token() or (os.getenv("RENDER_WORKER_API") or "").strip()
     if not tok:
+        # When no token is configured, allow direct /logs & /api/logs access cleanly
         return True
     auth = (request.headers.get("authorization") or "").strip()
     cand = (
@@ -1388,6 +1400,7 @@ def _check_worker_logs_auth(request: Request):
         else (request.query_params.get("token") or request.cookies.get("worker_logs_tok") or "").strip()
     )
     if not cand:
+        # Allow domainless browser access only if TRACKLY_URL isn't enforcing an origin
         return False
     return hmac.compare_digest(cand, tok)
 
@@ -2071,6 +2084,8 @@ async def api_admin_logs_toggle(request: Request):
 # =============================================================================
 _WORKER_LOG_QUEUE: deque = deque(maxlen=500)
 _base_t_raw = (os.getenv("TRACKLY_URL") or os.getenv("TRACKLY_PUBLIC_URL") or os.getenv("TRACKLY_BASE_URL") or "").split(",")[0].strip().rstrip("/")
+if _base_t_raw and not _base_t_raw.startswith(("http://", "https://")):
+    _base_t_raw = f"https://{_base_t_raw}"
 _TRACKLY_LOGS_URL = (os.getenv("TRACKLY_LOGS_URL") or (f"{_base_t_raw}/api/internal/worker-logs" if _base_t_raw else "")).strip()
 
 class _TracklyLogsForwarder(logging.Handler):
@@ -2109,9 +2124,16 @@ async def _push_worker_logs_to_trackly() -> bool:
         hdrs["Authorization"] = f"Bearer {tok}"
     if _base_t_raw:
         hdrs["X-Trackly-Origin"] = _base_t_raw
+    _self_origin = (os.getenv("RENDER_EXTERNAL_URL") or "").strip()
+    if not _self_origin:
+        _self_host = (os.getenv("RENDER_EXTERNAL_HOSTNAME") or "").strip()
+        if _self_host:
+            _self_origin = f"https://{_self_host}"
+    if _self_origin:
+        hdrs["X-Worker-Origin"] = _self_origin
     try:
         cli = _get_http_client()
-        r = await cli.post(_TRACKLY_LOGS_URL, json={"worker": wname, "logs": batch}, headers=hdrs, timeout=10.0)
+        r = await cli.post(_TRACKLY_LOGS_URL, json={"worker": wname, "worker_url": _self_origin, "logs": batch}, headers=hdrs, timeout=10.0)
         if r.status_code == 200:
             try:
                 rj = r.json()

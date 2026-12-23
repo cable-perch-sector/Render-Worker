@@ -1,16 +1,12 @@
 """
-Trackly Render Free Tier Headless Browser Worker v6 — Turbo Warm-Browser Edition (512MB RAM Tuned).
-- Keeps ONE warm persistent Chromium browser process alive across requests (auto-recycled every 25 captures
-  or on crash to stay well under 280MB RAM on Render Free Tier) and opens lightweight incognito contexts per request.
-  Cuts capture time by ~60-75% (from ~10-14s down to ~2.5-4.5s on 0.1 CPU!).
+Trackly Render Headless Browser Worker — Warm-Browser Edition (512MB RAM Tuned).
+- Keeps a warm persistent Chromium browser process alive across requests and opens lightweight incognito contexts per request.
 - Strict Semaphore(1) lock prevents OOM crashes on Render Free Tier (512MB RAM / 0.1 CPU).
 - Auth via Bearer token (`RENDER_WORKER_API` env var).
-- Bulletproof Cookie Vault Injection (`cookie_objects` + `cookies` string, `.root_domain`, `secure=True`, X <-> Twitter mirror).
-- Anti-White-Page Stealth Engine (Android Chrome Mobile UA, `navigator.webdriver` patch, Smart SPA Hydration Wait Loop).
-- Surgical QR Code, Telegram Popup & Overlay Cleaner (HDHub4u & general sites).
-- Zero-Egress Direct Upload Mode to Cloudflare Worker B2 Gateway — automatically strips `?dl=1` / `download` params
-  on `workers.dev` URLs so browsers render instant inline previews instead of triggering downloads.
-- Accurate runtime telemetry (`total_active_ms`, `total_active_minutes`, `captures_ok`) for Trackly API Usage dashboard.
+- Expiry-aware Cookie Vault Injection (`cookie_objects` + `cookies` string, `.root_domain`, `secure=True`, X <-> Twitter mirror).
+- Full-length webpage snapshot capture (dynamic auto-scroll until page height stabilizes, up to Chromium 32,000px bitmap ceiling).
+- Explicit HF S3 upload diagnostics (`upload_status`, `upload_error`) so empty screenshot URLs never fail silently.
+- Independent `/logs` dark live console, `/logs?format=json`, `/api/logs`, and `/logs.txt`.
 """
 import asyncio
 import base64
@@ -20,6 +16,7 @@ import hashlib
 import hmac
 import random
 import secrets
+import threading
 from contextlib import asynccontextmanager
 import ipaddress
 import logging
@@ -31,7 +28,7 @@ import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 
 import httpx
@@ -45,7 +42,7 @@ IST_OFFSET = timezone(timedelta(hours=5, minutes=30))
 
 _LOG_RING = deque(maxlen=1500)
 _LOG_SEQ = 0
-DEFAULT_LOG_WEBHOOK_URL = "https://discord.com/api/webhooks/1585160246349791317/pXsxgAYNql38uhKI8N8PgmoRPO_8rvVqgD8sKGEWDVWLH-y0HEz65ejNwdvqGP9WElRO"
+DEFAULT_LOG_WEBHOOK_URL = ""
 _DISCORD_MSG_ID_FILE = "/tmp/trackly_worker_discord_msg_id.json"
 
 _LAST_DISCORD_SEQ = 0
@@ -57,8 +54,10 @@ _DISCORD_WEBHOOK_URL = (
 ).strip()
 _DISCORD_LOGS_ENABLED = bool(
     _DISCORD_WEBHOOK_URL
-    and str(os.getenv("DISCORD_LOGS_ENABLED", "1")).strip().lower() not in ("0", "false", "no", "off")
+    and str(os.getenv("ENABLE_DISCORD_LOGS", "false")).strip().lower() in ("1", "true", "yes", "on")
+    and str(os.getenv("DISCORD_LOGS_ENABLED", "0")).strip().lower() in ("1", "true", "yes", "on")
 )
+WORKER_LOGS_ENABLED = str(os.getenv("WORKER_LOGS_ENABLED", "1")).strip().lower() not in ("0", "false", "no", "off")
 _DISCORD_WEBHOOK_DEAD = False
 _DISCORD_CONSECUTIVE_404 = 0
 _DISCORD_SYNC_TASK = None
@@ -174,8 +173,8 @@ class _RenderLoggerProxy:
 logger = _RenderLoggerProxy()
 
 _SESSION_TX_BYTES = 0
-WORKER_LOGS_ENABLED = (os.getenv("WORKER_LOGS_ENABLED") or "false").strip().lower() in ("1", "true", "yes", "on")
-app = FastAPI(title="Trackly Render Browser Worker v1", docs_url=None, redoc_url=None, openapi_url=None)
+WORKER_LOGS_ENABLED = (os.getenv("WORKER_LOGS_ENABLED") or "true").strip().lower() not in ("0", "false", "no", "off")
+app = FastAPI(title="Trackly Render Browser Worker", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
@@ -239,6 +238,11 @@ def _verify_trackly_caller(request: Request):
         raise HTTPException(status_code=403, detail="Origin not in TRACKLY_URL allowlist")
 
 _BROWSER_LOCK = asyncio.Semaphore(1)
+_PENDING_QUEUE = 0
+_MAX_PENDING_QUEUE = max(1, min(16, int(os.getenv("MAX_PENDING_QUEUE") or "4")))
+_CAPTURE_WATCHDOG_SEC = max(15.0, min(90.0, float(os.getenv("CAPTURE_WATCHDOG_SEC") or "48")))
+_DNS_SAFE_CACHE: Dict[str, Tuple[float, bool]] = {}
+_BG_TASKS: List[asyncio.Task] = []
 _START_MONO = time.time()
 _STATS: Dict[str, Any] = {
     "captures_ok": 0,
@@ -590,19 +594,27 @@ def _normalize_same_site(val: Any) -> str:
     return "Lax"
 
 
-def _build_playwright_cookies(url: str, cookie_objects: Any, cookie_str: str) -> List[Dict[str, Any]]:
+def _build_playwright_cookies(url: str, cookie_objects: Any, cookie_str: str) -> Tuple[List[Dict[str, Any]], int]:
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     is_https = parsed.scheme == "https"
     root_dom = _root_cookie_domain(host) or host
+    now_ts = time.time()
     out: List[Dict[str, Any]] = []
     seen = set()
+    expired_skipped = 0
 
-    def _add_one(name: str, value: str, domain: str = "", path: str = "/", secure: Optional[bool] = None, http_only: bool = False, same_site: str = "Lax"):
+    def _add_one(name: str, value: str, domain: str = "", path: str = "/", secure: Optional[bool] = None, http_only: bool = False, same_site: str = "Lax", expires: Optional[float] = None):
+        nonlocal expired_skipped
         n = (name or "").strip()
         v = str(value if value is not None else "").strip()
         if not n or any(ch in n for ch in (" ", "\t", "\r", "\n", ";", "=")):
             return
+        if expires is not None and expires > 0:
+            exp_sec = expires / 1000.0 if expires > 10_000_000_000 else expires
+            if exp_sec <= now_ts:
+                expired_skipped += 1
+                return
         dom = (domain or "").strip().lower() or root_dom
         if not dom.startswith(".") and "." in dom and not n.startswith("__Host-"):
             dom = "." + dom
@@ -618,7 +630,7 @@ def _build_playwright_cookies(url: str, cookie_objects: Any, cookie_str: str) ->
         if key in seen:
             return
         seen.add(key)
-        out.append({
+        entry: Dict[str, Any] = {
             "name": n,
             "value": v,
             "domain": dom,
@@ -626,13 +638,45 @@ def _build_playwright_cookies(url: str, cookie_objects: Any, cookie_str: str) ->
             "secure": sec,
             "httpOnly": bool(http_only),
             "sameSite": ss,
-        })
+        }
+        if expires is not None and expires > 0:
+            entry["expires"] = expires / 1000.0 if expires > 10_000_000_000 else expires
+        out.append(entry)
+
+    def _cookie_matches_host(ck_dom: str, target_host: str) -> bool:
+        c = (ck_dom or "").strip().lower().lstrip(".")
+        t = (target_host or "").strip().lower().lstrip(".")
+        if not c or not t:
+            return True
+        if t == c or t.endswith("." + c):
+            return True
+        # Explicit safe platform mirrors (same owner service)
+        if (c.endswith("twitter.com") and (t == "x.com" or t.endswith(".x.com"))):
+            return True
+        if (c.endswith("x.com") and (t == "twitter.com" or t.endswith(".twitter.com"))):
+            return True
+        if (c.endswith("reddit.com") and t.endswith("reddit.com")):
+            return True
+        if (c.endswith("instagram.com") and t.endswith("instagram.com")):
+            return True
+        if ("google." in c and "google." in t):
+            return True
+        return False
 
     if isinstance(cookie_objects, list) and cookie_objects:
         for item in cookie_objects:
             if not isinstance(item, dict) or not item.get("name"):
                 continue
             dom = str(item.get("domain") or "").strip()
+            if dom and not _cookie_matches_host(dom, host):
+                continue
+            exp_raw = item.get("expirationDate", item.get("expires", item.get("expiry")))
+            exp_val: Optional[float] = None
+            try:
+                if exp_raw not in (None, "", 0, -1):
+                    exp_val = float(exp_raw)
+            except Exception:
+                exp_val = None
             _add_one(
                 name=str(item.get("name") or ""),
                 value=str(item.get("value") or ""),
@@ -641,22 +685,31 @@ def _build_playwright_cookies(url: str, cookie_objects: Any, cookie_str: str) ->
                 secure=item.get("secure"),
                 http_only=bool(item.get("httpOnly", False)),
                 same_site=str(item.get("sameSite") or "Lax"),
+                expires=exp_val,
             )
             if dom.lstrip(".").endswith("twitter.com") and host.endswith("x.com"):
-                _add_one(str(item.get("name") or ""), str(item.get("value") or ""), ".x.com", str(item.get("path") or "/"), True, bool(item.get("httpOnly", False)), str(item.get("sameSite") or "Lax"))
+                _add_one(str(item.get("name") or ""), str(item.get("value") or ""), ".x.com", str(item.get("path") or "/"), True, bool(item.get("httpOnly", False)), str(item.get("sameSite") or "Lax"), exp_val)
             elif dom.lstrip(".").endswith("x.com") and host.endswith("twitter.com"):
-                _add_one(str(item.get("name") or ""), str(item.get("value") or ""), ".twitter.com", str(item.get("path") or "/"), True, bool(item.get("httpOnly", False)), str(item.get("sameSite") or "Lax"))
+                _add_one(str(item.get("name") or ""), str(item.get("value") or ""), ".twitter.com", str(item.get("path") or "/"), True, bool(item.get("httpOnly", False)), str(item.get("sameSite") or "Lax"), exp_val)
+            elif dom.lstrip(".").endswith("reddit.com") and host.endswith("reddit.com"):
+                _add_one(str(item.get("name") or ""), str(item.get("value") or ""), ".reddit.com", str(item.get("path") or "/"), True, bool(item.get("httpOnly", False)), str(item.get("sameSite") or "Lax"), exp_val)
     elif cookie_str:
-        for part in cookie_str.split(";"):
+        clean_hdr = re.sub(r"^cookie:\s*", "", cookie_str.strip(), flags=re.I)
+        for part in clean_hdr.split(";"):
             if "=" in part:
                 k, v = part.split("=", 1)
                 _add_one(k.strip(), v.strip(), root_dom, "/", is_https, False, "Lax")
                 if host.endswith("x.com"):
                     _add_one(k.strip(), v.strip(), ".twitter.com", "/", True, False, "Lax")
+                elif host.endswith("twitter.com"):
+                    _add_one(k.strip(), v.strip(), ".x.com", "/", True, False, "Lax")
 
     if host.endswith("instagram.com"):
         _add_one("ig_nrcb", "1", ".instagram.com", "/", True, False, "Lax")
-    return out[:150]
+    elif host == "google.com" or host.endswith(".google.com") or host.endswith("youtube.com"):
+        if not any(c["name"].upper() == "CONSENT" for c in out):
+            _add_one("CONSENT", "YES+cb.20240101-01-p0.en+FX+000", root_dom, "/", True, False, "Lax")
+    return out[:150], expired_skipped
 
 
 async def _get_warm_browser():
@@ -1079,28 +1132,47 @@ async def _discord_worker_logs_loop():
                 await _push_worker_logs_once(cli, force=False)
 
 
-@app.on_event("startup")
-async def _worker_startup():
-    global _DISCORD_SYNC_TASK
-    logger.info("[BOOT] Trackly Render Worker v12 HF-S3 LIVE | worker=%s | auth=%s | hf_s3=%s | log_webhook=discord_patch | max_warm_uses=%s | ram_guard=%.0fMB | idle_close=%.0fs", WORKER_NAME, bool(RENDER_WORKER_API), bool(HF_ENDPOINT and HF_KEY_ID and HF_SECRET_KEY), _MAX_USES_PER_BROWSER, _RAM_RECYCLE_MB, _IDLE_CLOSE_SECONDS)
-    if _DISCORD_SYNC_TASK is None or _DISCORD_SYNC_TASK.done():
+@asynccontextmanager
+async def _worker_lifespan(_app: FastAPI):
+    global _DISCORD_SYNC_TASK, _BG_TASKS
+    logger.info(
+        "[BOOT] Trackly Render Worker LIVE | worker=%s | auth=%s | hf_s3=%s | logs_push=%s | discord_logs=%s | max_queue=%s | watchdog=%.0fs | ram_guard=%.0fMB | idle_close=%.0fs",
+        WORKER_NAME,
+        bool(RENDER_WORKER_API),
+        bool(HF_ENDPOINT and HF_KEY_ID and HF_SECRET_KEY),
+        bool(_TRACKLY_LOGS_URL),
+        _DISCORD_LOGS_ENABLED,
+        _MAX_PENDING_QUEUE,
+        _CAPTURE_WATCHDOG_SEC,
+        _RAM_RECYCLE_MB,
+        _IDLE_CLOSE_SECONDS,
+    )
+    _BG_TASKS = [
+        asyncio.create_task(_idle_browser_reaper_loop()),
+        asyncio.create_task(_worker_logs_forwarder_loop()),
+    ]
+    if _DISCORD_LOGS_ENABLED:
         _DISCORD_SYNC_TASK = asyncio.create_task(_discord_worker_logs_loop())
-    asyncio.create_task(_idle_browser_reaper_loop())
-
-
-@app.on_event("shutdown")
-async def _worker_shutdown():
-    global _HTTP_CLIENT, _DISCORD_SYNC_TASK
-    if _DISCORD_SYNC_TASK:
-        _DISCORD_SYNC_TASK.cancel()
-    logger.info("[SHUTDOWN] Closing warm Chromium browser & HTTP client cleanly...")
-    await _close_warm_browser()
+        _BG_TASKS.append(_DISCORD_SYNC_TASK)
     try:
-        if _HTTP_CLIENT is not None and not _HTTP_CLIENT.is_closed:
-            await _HTTP_CLIENT.aclose()
-            _HTTP_CLIENT = None
-    except Exception:
-        pass
+        yield
+    finally:
+        for t in list(_BG_TASKS):
+            if t and not t.done():
+                t.cancel()
+        if _BG_TASKS:
+            await asyncio.gather(*_BG_TASKS, return_exceptions=True)
+        _BG_TASKS = []
+        logger.info("[SHUTDOWN] Closing warm Chromium browser & HTTP client cleanly...")
+        await _close_warm_browser()
+        try:
+            if _HTTP_CLIENT is not None and not _HTTP_CLIENT.is_closed:
+                await _HTTP_CLIENT.aclose()
+                globals()["_HTTP_CLIENT"] = None
+        except Exception:
+            pass
+
+app.router.lifespan_context = _worker_lifespan
 
 
 def _parse_hf_endpoint_worker(raw_endpoint: str, explicit_bucket: str = "") -> Tuple[str, str, str]:
@@ -1148,22 +1220,25 @@ async def _upload_to_hf_s3(
     hf_key_id: str,
     hf_secret_key: str,
     hf_bucket: str = "",
-) -> str:
+) -> Tuple[str, str]:
     """
     Uploads snapshot directly to Hugging Face 100GB S3 Storage Bucket (path-style SigV4, us-east-1),
     sharded under `snapshots/YYYY/MM/DD/<2-hex>/RW-...jpg` (<10,000 files/folder),
-    and returns a 7-day (604,800s) presigned GET URL.
+    and returns `(signed_url, error_code)`.
     """
     from urllib.parse import quote as _quote
-    if not (hf_endpoint and hf_key_id and hf_secret_key and img_bytes):
-        return ""
+    if not img_bytes:
+        return "", "empty_image"
+    if not (hf_endpoint and hf_key_id and hf_secret_key):
+        logger.warning("[HF-S3-ERR] hf_not_configured (missing HF_ENDPOINT/HF_KEY_ID/HF_SECRET_KEY)")
+        return "", "hf_not_configured"
     if len(img_bytes) > HF_MAX_FILE_BYTES:
         logger.warning("[HF-S3-ERR] Snapshot %d bytes exceeds 50 MiB cap", len(img_bytes))
-        return ""
+        return "", "hf_size_limit"
 
     origin, prefix, bucket = _parse_hf_endpoint_worker(hf_endpoint, hf_bucket)
     if not (origin and bucket):
-        return ""
+        return "", "hf_invalid_endpoint"
 
     now_utc = datetime.now(timezone.utc)
     sha256_hex = hashlib.sha256(img_bytes).hexdigest()
@@ -1220,50 +1295,179 @@ async def _upload_to_hf_s3(
                 p_sig = hmac.new(_hf_signing_key(hf_secret_key, date_stamp), p_sts.encode("utf-8"), hashlib.sha256).hexdigest()
                 signed_url = f"{origin}{canonical_uri}?{c_qs}&X-Amz-Signature={p_sig}"
                 logger.info("[HF-S3-OK] uploaded %s (%.1fKB) -> bucket=%s (7d presigned)", object_key, len(img_bytes) / 1024.0, bucket)
-                return signed_url
+                return signed_url, ""
+            err_code = f"hf_http_{resp.status_code}"
             logger.warning("[HF-S3-ERR] attempt=%d status=%s bucket=%s body=%r", attempt + 1, resp.status_code, bucket, (resp.text or "")[:160])
             if resp.status_code in (500, 502, 504) and attempt < 2:
                 await asyncio.sleep(1.2)
                 continue
-            return ""
+            return "", err_code
         except Exception as exc:
+            err_code = f"hf_{type(exc).__name__}"
             logger.warning("[HF-S3-ERR] attempt=%d %s: %s", attempt + 1, type(exc).__name__, str(exc)[:140])
             if attempt < 1:
                 await asyncio.sleep(0.8)
             else:
-                break
-    return ""
+                return "", err_code
+    return "", "hf_upload_failed"
 
 
 @app.get("/health")
 async def health():
     ram_mb = _get_container_ram_mb()
-    logger.info("[HEALTH] OK | ram=%.1fMB/512MB captures_ok=%s captures_err=%s active_min=%.2f warm=%s", ram_mb, _STATS["captures_ok"], _STATS["captures_err"], _STATS["total_active_ms"] / 60000.0, bool(_PW_STATE.get("browser") and _PW_STATE["browser"].is_connected()))
-    return JSONResponse({"ok": True, "worker": WORKER_NAME, "ram_mb": ram_mb, "ram_limit_mb": 512, "version": "v2", "session_tx_mb": round(_SESSION_TX_BYTES / 1048576.0, 2)})
+    busy = _BROWSER_LOCK.locked()
+    return JSONResponse({
+        "ok": True,
+        "worker": WORKER_NAME,
+        "ram_mb": ram_mb,
+        "ram_limit_mb": 512,
+        "pending_queue": _PENDING_QUEUE,
+        "max_pending_queue": _MAX_PENDING_QUEUE,
+        "browser_busy": busy,
+        "logs_enabled": bool(globals().get("WORKER_LOGS_ENABLED", True)),
+        "session_tx_mb": round(_SESSION_TX_BYTES / 1048576.0, 2),
+    })
 
 
-_PURE_WHITE_HTML = '<!DOCTYPE html><html><head><meta charset="utf-8"><title></title></head><body style="background:#ffffff;margin:0;padding:0;width:100%;height:100vh;"></body></html>'
+_WORKER_LOGS_RING: deque = deque(maxlen=2500)
+_WORKER_LOG_SEQ = 0
 
+class _WorkerRingHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        global _WORKER_LOG_SEQ
+        try:
+            if not globals().get("WORKER_LOGS_ENABLED", True):
+                return
+            _WORKER_LOG_SEQ += 1
+            msg = _mask_worker_secrets(self.format(record)[:2000])
+            msg = re.sub(r"(cookie|password|secret|api_key|token)\s*[:=]\s*[^\s;,&\"']+", r"\1=[REDACTED]", msg, flags=re.I)
+            _WORKER_LOGS_RING.append({
+                "id": _WORKER_LOG_SEQ,
+                "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "ts_epoch": round(record.created, 3),
+                "source": WORKER_NAME,
+                "level": record.levelname.upper(),
+                "logger": record.name,
+                "message": msg,
+            })
+        except Exception:
+            pass
 
-@app.get("/api/logs", response_class=HTMLResponse)
-async def api_worker_logs(request: Request):
-    return HTMLResponse(_PURE_WHITE_HTML, status_code=200, headers={"Cache-Control": "no-store"})
+_ring_handler = _WorkerRingHandler()
+_ring_handler.setFormatter(logging.Formatter("%(message)s"))
+logging.getLogger().addHandler(_ring_handler)
 
+_WORKER_LOGS_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Worker Live Logs</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif;height:100dvh;display:flex;flex-direction:column}
+.bar{display:flex;align-items:center;gap:8px;padding:10px 14px;background:#111827;border-bottom:1px solid #1f2937;flex-wrap:wrap}
+.title{font-weight:800;font-size:14px;color:#fff;margin-right:auto}
+.ctrl{background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:8px;padding:6px 10px;font-size:12px}
+.btn{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:6px 12px;font-size:12px;font-weight:700;cursor:pointer}
+.btn.sec{background:#1e293b;color:#cbd5e1;border:1px solid #334155}.btn.red{background:#991b1b;color:#fee2e2}
+#box{flex:1;overflow-y:auto;padding:10px 14px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.55}
+.row{display:flex;gap:8px;padding:2px 6px;border-bottom:1px solid rgba(30,41,59,.45);word-break:break-word}
+.ts{color:#64748b;white-space:nowrap}.src{color:#38bdf8;font-weight:700;white-space:nowrap}.lvl{font-weight:700;min-width:56px}
+.INFO{color:#4ade80}.WARNING{color:#fbbf24}.ERROR,.CRITICAL{color:#f87171}.msg{flex:1;white-space:pre-wrap}
+</style></head><body>
+<div class="bar"><span class="title" id="t">Render Worker Live Logs</span>
+<select id="lvl" class="ctrl"><option value="ALL">ALL</option><option value="INFO">INFO</option><option value="WARNING">WARNING</option><option value="ERROR">ERROR</option></select>
+<input id="q" class="ctrl" placeholder="Search..." />
+<button class="btn" onclick="location.href='/logs?format=json'">JSON</button>
+<button class="btn sec" onclick="load()">Refresh</button>
+<button class="btn red" onclick="clearLogs()">Clear</button></div>
+<div id="box">Loading...</div>
+<script>
+function esc(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+async function load(){
+  try{
+    const p=new URLSearchParams({level:document.getElementById("lvl").value,search:document.getElementById("q").value.trim(),limit:"800"});
+    const r=await fetch("/api/logs?"+p.toString(),{credentials:"same-origin"});
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    const d=await r.json();
+    document.getElementById("t").textContent=(d.service||"Render Worker")+" Logs ("+(d.returned||0)+"/"+(d.total_buffered||0)+")";
+    const rows=d.logs||[];
+    document.getElementById("box").innerHTML=rows.length?rows.map(e=>"<div class=row><span class=ts>"+esc(e.timestamp)+"</span><span class=src>["+esc(e.source)+"]</span><span class=\"lvl "+esc(e.level)+"\">"+esc(e.level)+"</span><span class=msg>"+esc(e.message)+"</span></div>").join(""):"No matching logs yet.";
+  }catch(e){document.getElementById("box").textContent="Error: "+e.message;}
+}
+async function clearLogs(){if(!confirm("Clear worker logs?"))return;await fetch("/api/logs/clear",{method:"POST"});load();}
+document.getElementById("lvl").onchange=load;document.getElementById("q").oninput=load;load();setInterval(load,3000);
+</script></body></html>"""
 
-@app.post("/api/logs/clear", response_class=HTMLResponse)
+def _filter_worker_logs(level: str = "ALL", search: str = "", limit: int = 800):
+    lvl = (level or "ALL").strip().upper()
+    q = (search or "").strip().lower()
+    cap = max(1, min(2500, int(limit or 800)))
+    items = list(_WORKER_LOGS_RING)
+    out = [
+        x for x in items
+        if (lvl == "ALL" or x.get("level") == lvl)
+        and (not q or q in f"{x.get('source','')} {x.get('level','')} {x.get('message','')}".lower())
+    ]
+    return out[-cap:], len(items)
+
+def _check_worker_logs_auth(request: Request):
+    tok = (os.getenv("RENDER_WORKER_API") or "").strip()
+    if not tok:
+        return True
+    auth = (request.headers.get("authorization") or "").strip()
+    cand = auth[7:].strip() if auth.lower().startswith("bearer ") else (request.query_params.get("token") or "").strip()
+    if not cand:
+        return False
+    return hmac.compare_digest(cand, tok)
+
+@app.get("/api/logs")
+async def api_worker_logs(request: Request, level: str = "ALL", search: str = "", limit: int = 800):
+    if not _check_worker_logs_auth(request):
+        return JSONResponse({"ok": False, "service": WORKER_NAME, "detail": "Unauthorized"}, status_code=401)
+    rows, total = _filter_worker_logs(level=level, search=search, limit=limit)
+    return JSONResponse({
+        "ok": True,
+        "service": WORKER_NAME,
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "logs_enabled": bool(globals().get("WORKER_LOGS_ENABLED", True)),
+        "total_buffered": total,
+        "returned": len(rows),
+        "logs": rows,
+    }, headers={"Cache-Control": "no-store"})
+
+@app.post("/api/logs/clear")
 async def api_worker_logs_clear(request: Request):
-    return HTMLResponse(_PURE_WHITE_HTML, status_code=200, headers={"Cache-Control": "no-store"})
+    if not _check_worker_logs_auth(request):
+        return JSONResponse({"ok": False, "service": WORKER_NAME, "detail": "Unauthorized"}, status_code=401)
+    _WORKER_LOGS_RING.clear()
+    logger.info("[LOGS] Worker buffer cleared")
+    return JSONResponse({"ok": True, "service": WORKER_NAME, "cleared": True})
 
-
-@app.get("/logs.txt", response_class=HTMLResponse)
+@app.get("/logs.txt")
 async def download_worker_logs_txt(request: Request):
-    return HTMLResponse(_PURE_WHITE_HTML, status_code=200, headers={"Cache-Control": "no-store"})
+    if not _check_worker_logs_auth(request):
+        return JSONResponse({"ok": False, "detail": "Unauthorized"}, status_code=401)
+    rows, _ = _filter_worker_logs(limit=2500)
+    body = "\n".join(f"{r['timestamp']} [{r['source']}] {r['level']} {r['message']}" for r in rows)
+    return PlainTextResponse(content=body, headers={"Content-Disposition": "attachment; filename=worker_logs.txt", "Cache-Control": "no-store"})
 
-
-@app.get("/logs", response_class=HTMLResponse)
-async def worker_live_logs_page():
-    return HTMLResponse(_PURE_WHITE_HTML, status_code=200, headers={"Cache-Control": "no-store"})
-
+@app.get("/logs")
+@app.get("/Logs")
+async def worker_live_logs_page(request: Request, format: str = "", level: str = "ALL", search: str = "", limit: int = 800):
+    accept = (request.headers.get("accept") or "").lower()
+    wants_json = format.lower() == "json" or ("application/json" in accept and "text/html" not in accept)
+    if wants_json:
+        if not _check_worker_logs_auth(request):
+            return JSONResponse({"ok": False, "service": WORKER_NAME, "detail": "Unauthorized"}, status_code=401)
+        rows, total = _filter_worker_logs(level=level, search=search, limit=limit)
+        return JSONResponse({
+            "ok": True,
+            "service": WORKER_NAME,
+            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "logs_enabled": bool(globals().get("WORKER_LOGS_ENABLED", True)),
+            "total_buffered": total,
+            "returned": len(rows),
+            "logs": rows,
+        }, headers={"Cache-Control": "no-store"})
+    return HTMLResponse(_WORKER_LOGS_HTML, status_code=200, headers={"Cache-Control": "no-store"})
 
 @app.get("/api/stats")
 async def stats(request: Request):
@@ -1275,6 +1479,10 @@ async def stats(request: Request):
         "total_active_minutes": active_min,
         "uptime_minutes": uptime_min,
         "warm_browser_active": bool(_PW_STATE.get("browser") and _PW_STATE["browser"].is_connected()),
+        "pending_queue": _PENDING_QUEUE,
+        "max_pending_queue": _MAX_PENDING_QUEUE,
+        "browser_busy": _BROWSER_LOCK.locked(),
+        "logs_enabled": bool(globals().get("WORKER_LOGS_ENABLED", True)),
         "ram_mb": _get_container_ram_mb(),
         "ram_limit_mb": 512,
     }
@@ -1296,10 +1504,10 @@ async def capture(request: Request, payload: Dict[str, Any]):
     block_ads = bool(payload.get("block_ads", True))
     quality = max(40, min(90, int(payload.get("quality") or 70)))
     return_base64 = bool(payload.get("return_base64", False))
-    # Prefer the worker's own HF_ENDPOINT / HF_KEY_ID / HF_SECRET_KEY env vars first; fall back to Trackly payload if unset
-    hf_ep = str(HF_ENDPOINT or payload.get("hf_endpoint") or "").strip().rstrip("/")
-    hf_kid = str(HF_KEY_ID or payload.get("hf_key_id") or "").strip()
-    hf_sec = str(HF_SECRET_KEY or payload.get("hf_secret_key") or "").strip()
+    # Strictly use the worker's own HF credentials from ENV (never accept secret keys over the wire)
+    hf_ep = str(HF_ENDPOINT or "").strip().rstrip("/")
+    hf_kid = str(HF_KEY_ID or "").strip()
+    hf_sec = str(HF_SECRET_KEY or "").strip()
     hf_bkt = str(payload.get("hf_bucket") or HF_BUCKET or "trackly").strip().strip("/") or "trackly"
     cookie_str = str(payload.get("cookies") or "").strip()
     cookie_objects = payload.get("cookie_objects")
@@ -1310,333 +1518,418 @@ async def capture(request: Request, payload: Dict[str, Any]):
     default_wait = 4200 if is_spa else 1100
     wait_ms = max(400, min(15000, int(payload.get("wait_ms") or default_wait)))
 
+    global _PENDING_QUEUE
+    if _PENDING_QUEUE >= _MAX_PENDING_QUEUE:
+        logger.warning("[QUEUE-FULL] Rejecting %s (pending=%s/%s)", url[:80], _PENDING_QUEUE, _MAX_PENDING_QUEUE)
+        return JSONResponse(
+            {"ok": False, "error": "worker_busy", "pending": _PENDING_QUEUE, "max_pending": _MAX_PENDING_QUEUE},
+            status_code=429,
+            headers={"Retry-After": "5"},
+        )
+
     t0 = time.time()
-    async with _BROWSER_LOCK:
-        if await request.is_disconnected():
-            logger.info("[QUEUE-SKIP] Client disconnected before capture started for %s", url)
-            raise HTTPException(status_code=499, detail="Client disconnected")
-        if _get_container_ram_mb() >= _RAM_RECYCLE_MB:
-            logger.info("[RAM-GUARD-PRE] RAM %.1fMB >= %dMB — recycling Chromium before capture", _get_container_ram_mb(), _RAM_RECYCLE_MB)
-            await _close_warm_browser()
-            gc.collect()
-        context = None
-        try:
-            browser = await _get_warm_browser()
-            vw, vh = (390, 844) if viewport_mode == "mobile" else ((768, 1024) if viewport_mode == "tablet" else (1280, 800))
-            ua = (
-                "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.135 Mobile Safari/537.36"
-                if mobile
-                else "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.135 Safari/537.36"
-            )
-            ch_headers = {
-                "Sec-CH-UA": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
-                "Sec-CH-UA-Mobile": "?1" if mobile else "?0",
-                "Sec-CH-UA-Platform": '"Android"' if mobile else '"Windows"',
-                "Accept-Language": "en-US,en;q=0.9",
-            }
-            context = await browser.new_context(
-                viewport={"width": vw, "height": vh},
-                device_scale_factor=1.0,
-                is_mobile=mobile,
-                has_touch=(mobile or viewport_mode == "tablet"),
-                java_script_enabled=not disable_js,
-                user_agent=ua,
-                extra_http_headers=ch_headers,
-                locale="en-US",
-                timezone_id="Asia/Kolkata",
-            )
-            await context.add_init_script(STEALTH_INIT_JS)
-
-            pw_cookies = _build_playwright_cookies(url, cookie_objects, cookie_str)
-            if pw_cookies:
-                ck_doms = sorted(set(c.get("domain", "") for c in pw_cookies))[:6]
-                logger.info("[COOKIES] Injecting %s cookies for domains=%s", len(pw_cookies), ck_doms)
-                try:
-                    await context.add_cookies(pw_cookies)
-                except Exception:
-                    for ck in pw_cookies:
-                        try:
-                            await context.add_cookies([ck])
-                        except Exception:
-                            pass
-
-            page = await context.new_page()
-
-            def _is_ssrf_subrequest(req_url: str) -> bool:
-                try:
-                    p = urlparse(req_url)
-                    if p.scheme not in ("http", "https"):
-                        return False
-                    h = (p.hostname or "").strip().lower()
-                    if _is_obfuscated_or_local_host(h):
-                        return True
-                    try:
-                        ipaddress.ip_address(h)
-                        return _is_private_ip(h)
-                    except ValueError:
-                        return False
-                except Exception:
-                    return True
-
-            async def _route_handler(route):
-                req_url = route.request.url
-                if _is_ssrf_subrequest(req_url):
-                    return await route.abort()
-                if route.request.resource_type == "document":
-                    return await route.continue_()
-                if block_ads:
-                    low_u = req_url.lower()
-                    if any(bad in low_u for bad in (
-                        "doubleclick", "googlesyndication", "adservice", "popads", "propellerads",
-                        "google-analytics.com", "googletagmanager.com", "facebook.net/en_us/fbevents",
-                        "chart.googleapis.com/chart?cht=qr", "api.qrserver.com/v1/create-qr-code",
-                        "quickchart.io/qr"
-                    )) or route.request.resource_type in ("media", "font", "websocket", "eventsource") or (block_ads and any(td in (route.request.url or "").lower() for td in ("googletagmanager.com", "google-analytics.com", "doubleclick.net", "connect.facebook.net", "hotjar.com", "clarity.ms", "ads-twitter.com"))):
-                        return await route.abort()
-                return await route.continue_()
-
-            await page.route("**/*", _route_handler)
-
+    _PENDING_QUEUE += 1
+    try:
+        async with _BROWSER_LOCK:
+            if await request.is_disconnected():
+                logger.info("[QUEUE-SKIP] Client disconnected before capture started for %s", url)
+                raise HTTPException(status_code=499, detail="Client disconnected")
+            if _get_container_ram_mb() >= _RAM_RECYCLE_MB:
+                logger.info("[RAM-GUARD-PRE] RAM %.1fMB >= %dMB — recycling Chromium before capture", _get_container_ram_mb(), _RAM_RECYCLE_MB)
+                await _close_warm_browser()
+                gc.collect()
+            context = None
             trace = []
             def _log(msg: str):
                 logger.info(msg)
                 trace.append(msg)
 
-            _log(f"[START] url={url} viewport={viewport_mode}({vw}x{vh}) full_page={full_page} cookies={len(pw_cookies)} is_spa={is_spa}")
-            resp = await page.goto(url, wait_until="domcontentloaded", timeout=25000)
-            if page.url and page.url.startswith(("http://", "https://")):
-                await _validate_url(page.url)
-            _log(f"[GOTO] status={resp.status if resp else 0} landed={page.url}")
+            async def _execute_capture_inner():
+                nonlocal context
+                browser = await _get_warm_browser()
+                vw, vh = (390, 844) if viewport_mode == "mobile" else ((768, 1024) if viewport_mode == "tablet" else (1280, 800))
+                ua = (
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.135 Mobile Safari/537.36"
+                    if mobile
+                    else "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.135 Safari/537.36"
+                )
+                ch_headers = {
+                    "Sec-CH-UA": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+                    "Sec-CH-UA-Mobile": "?1" if mobile else "?0",
+                    "Sec-CH-UA-Platform": '"Android"' if mobile else '"Windows"',
+                    "Accept-Language": "en-US,en;q=0.9",
+                }
+                context = await browser.new_context(
+                    viewport={"width": vw, "height": vh},
+                    device_scale_factor=1.0,
+                    is_mobile=mobile,
+                    has_touch=(mobile or viewport_mode == "tablet"),
+                    java_script_enabled=not disable_js,
+                    user_agent=ua,
+                    extra_http_headers=ch_headers,
+                    locale="en-US",
+                    timezone_id="Asia/Kolkata",
+                )
+                await context.add_init_script(STEALTH_INIT_JS)
 
-            elapsed_wait = 0
-            step_ms = 850
-            user_wait_ms = max(0, min(int(wait_ms or 0), 20000))
-            min_wait = max(2200 if is_spa else 550, min(user_wait_ms, 15000))
-            max_wait = max(user_wait_ms, 12500) if is_spa else max(user_wait_ms, 1200)
-            target_scroll_steps = max(4, min(20, int(payload.get("scroll_pages") or (12 if is_spa else 4))))
-            spa_max_height = 14000
-            ready_len = 0
-            splash_visible = False
-            scroll_steps_done = 0
-            while elapsed_wait < max_wait:
-                await page.wait_for_timeout(step_ms)
-                elapsed_wait += step_ms
-                # Active incremental scrolling so infinite-scroll SPAs & social feeds load 10-15+ pages cleanly
-                if not disable_js and full_page and elapsed_wait >= 1200 and scroll_steps_done < target_scroll_steps:
+                pw_cookies, cookies_expired_skipped = _build_playwright_cookies(url, cookie_objects, cookie_str)
+                if cookies_expired_skipped:
+                    logger.info("[COOKIES] Skipped %s expired cookie(s) before injection", cookies_expired_skipped)
+                if pw_cookies:
+                    ck_doms = sorted(set(c.get("domain", "") for c in pw_cookies))[:6]
+                    logger.info("[COOKIES] Injecting %s active cookies for domains=%s", len(pw_cookies), ck_doms)
                     try:
-                        await page.evaluate(
-                            """([step, capH]) => {
-                                const vh = window.innerHeight || 800;
-                                const maxY = Math.min(Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0), capH);
-                                const targetY = Math.min(maxY, (step + 1) * Math.round(vh * 0.92));
-                                window.scrollTo(0, targetY);
-                            }""",
-                            [scroll_steps_done, spa_max_height if is_spa else 24000],
-                        )
-                        scroll_steps_done += 1
+                        await context.add_cookies(pw_cookies)
                     except Exception:
-                        pass
-                if elapsed_wait >= min_wait:
-                    try:
-                        st_info = await page.evaluate(
-                            """() => {
-                                const txt = (document.body && document.body.innerText) ? document.body.innerText.trim() : '';
-                                const sp = document.getElementById('splash-screen');
-                                const spVis = !!(sp && window.getComputedStyle(sp).display !== 'none' && window.getComputedStyle(sp).visibility !== 'hidden');
-                                const imgs = document.querySelectorAll('main img, article img').length;
-                                return { len: txt.length, splash: spVis, imgs };
-                            }"""
-                        )
-                        ready_len = int(st_info.get("len", 0))
-                        splash_visible = bool(st_info.get("splash", False))
-                        if not splash_visible and elapsed_wait >= user_wait_ms and (ready_len >= 140 or (is_spa and st_info.get("imgs", 0) >= 3 and ready_len >= 60)):
-                            break
-                    except Exception:
-                        pass
-            if not disable_js and scroll_steps_done > 0:
-                try:
-                    await page.evaluate("() => window.scrollTo(0, 0)")
-                    await page.wait_for_timeout(250)
-                except Exception:
-                    pass
-            _log(f"[HYDRATE] waited={elapsed_wait}ms scrolls={scroll_steps_done} text_len={ready_len} splash={splash_visible} ram={_get_container_ram_mb()}MB")
+                        for ck in pw_cookies:
+                            try:
+                                await context.add_cookies([ck])
+                            except Exception:
+                                pass
 
-            is_instagram = "instagram.com" in (page.url or url).lower()
-            if not disable_js:
-                if is_instagram:
-                    # SAFE ZERO-CRASH INSTAGRAM HANDLER: Native Playwright clicks ONLY (never hide React root nodes -> zero white screen!)
-                    ig_dismissed = []
-                    for _attempt in range(3):
-                        clicked_this_round = False
-                        for _sel in (
-                            'button:has-text("Decline optional cookies")',
-                            'button:has-text("Allow all cookies")',
-                            'button:has-text("Only allow essential cookies")',
-                            'button:has-text("Not now")',
-                            '[role="button"]:has-text("Not now")',
-                            'div:text-is("Not now")',
-                            'span:text-is("Not now")',
-                            'button:has-text("Not Now")',
-                            '[role="button"]:has-text("Not Now")',
-                            'button:has-text("Continue on web")',
-                            'button[aria-label="Close"]',
-                            '[role="button"][aria-label="Close"]',
-                            'svg[aria-label="Close"]',
-                            '[role="dialog"] button:has(svg)',
-                        ):
-                            try:
-                                loc = page.locator(_sel).first
-                                if await loc.is_visible(timeout=700):
-                                    await loc.click(timeout=1500, force=True)
-                                    ig_dismissed.append(_sel)
-                                    clicked_this_round = True
-                                    await page.wait_for_timeout(1200)
-                                    break
-                            except Exception:
-                                pass
-                        if not clicked_this_round:
-                            try:
-                                has_save_modal = await page.evaluate("() => (document.body && document.body.innerText || '').toLowerCase().includes('save your login info')")
-                                if has_save_modal:
-                                    await page.keyboard.press("Escape")
-                                    await page.wait_for_timeout(600)
-                                    await page.mouse.click(vw - 34, 62)
-                                    ig_dismissed.append("close_dialog_x")
-                                    await page.wait_for_timeout(1200)
-                            except Exception:
-                                pass
-                        if "/accounts/onetap" in (page.url or "").lower():
-                            _log(f"[IG-ONETAP] Navigating back to target {url}")
-                            resp = await page.goto(url, wait_until="domcontentloaded", timeout=22000)
-                            if page.url and page.url.startswith(("http://", "https://")):
-                                await _validate_url(page.url)
-                            await page.wait_for_timeout(2200)
-                        else:
-                            break
-                    _log(f"[IG-SAFE-CLEAN] native_clicked={ig_dismissed} landed={page.url}")
-                    await page.evaluate(EAGER_IMG_JS, 14000)
-                    scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
-                    _log(f"[IG-SCROLL] scroll_height={scroll_h}px")
-                else:
-                    if "reddit.com" in (page.url or url).lower():
-                        # Dismiss "View in Reddit app" / xpromo bottom sheet (including Shadow DOM!)
-                        rd_clicks = []
-                        for _rsel in (
-                            'button:has-text("Continue")',
-                            'button[aria-label="Close"]',
-                            'xpromo-app-selector button:has-text("Continue")',
-                            'xpromo-bottom-sheet button[aria-label="Close"]',
-                            'button:has-text("Use App") ~ button',
-                        ):
-                            try:
-                                loc = page.locator(_rsel).first
-                                if await loc.is_visible(timeout=350):
-                                    await loc.click(timeout=900)
-                                    rd_clicks.append(_rsel)
-                                    await page.wait_for_timeout(300)
-                                    break
-                            except Exception:
-                                pass
+                page = await context.new_page()
+
+                async def _is_ssrf_subrequest(req_url: str) -> bool:
+                    try:
+                        p = urlparse(req_url)
+                        if p.scheme not in ("http", "https"):
+                            return False
+                        h = (p.hostname or "").strip().lower()
+                        if _is_obfuscated_or_local_host(h):
+                            return True
                         try:
-                            rd_hidden = await page.evaluate("""() => {
-                                let hidden = 0;
-                                const hideSel = 'xpromo-app-selector, xpromo-bottom-sheet, xpromo-nsfw-blocking-modal-desktop, shreddit-app-upsell, shreddit-async-loader[bundlename*="xpromo"], [slot="xpromo"], .XPromoPopup, [data-testid="xpromo-bottom-sheet"], #xpromo-bottom-sheet';
-                                const st = document.createElement('style');
-                                st.textContent = hideSel + ' { display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; } body, html { overflow: auto !important; position: static !important; }';
-                                (document.head || document.documentElement).appendChild(st);
-                                const killShadow = (root) => {
-                                    if (!root || !root.querySelectorAll) return;
-                                    root.querySelectorAll(hideSel).forEach(el => { el.style.setProperty('display', 'none', 'important'); hidden++; });
-                                    root.querySelectorAll('*').forEach(el => {
-                                        if (el.shadowRoot) {
-                                            el.shadowRoot.querySelectorAll('button, [role="button"]').forEach(b => {
-                                                const txt = ((b.innerText || b.getAttribute('aria-label') || '') + '').trim().toLowerCase();
-                                                if (txt === 'close' || txt === 'continue' || txt === '×' || txt === 'x' || txt.includes('continue in browser') || txt.includes('not now')) {
-                                                    try { b.click(); } catch(e) {}
-                                                }
-                                            });
-                                            killShadow(el.shadowRoot);
-                                        }
-                                    });
-                                };
-                                killShadow(document);
-                                return hidden;
-                            }""")
-                            _log(f"[REDDIT-XPROMO] clicked={rd_clicks} hidden={rd_hidden}")
+                            ipaddress.ip_address(h)
+                            return _is_private_ip(h)
+                        except ValueError:
+                            pass
+                        now_m = time.monotonic()
+                        cached = _DNS_SAFE_CACHE.get(h)
+                        if cached and now_m < cached[0]:
+                            return not cached[1]
+                        if len(_DNS_SAFE_CACHE) > 512:
+                            _DNS_SAFE_CACHE.clear()
+                        try:
+                            infos = await asyncio.to_thread(socket.getaddrinfo, h, None, type=socket.SOCK_STREAM)
+                            for info in infos:
+                                ip_str = info[4][0]
+                                if _is_private_ip(ip_str):
+                                    _DNS_SAFE_CACHE[h] = (now_m + 60.0, False)
+                                    return True
+                            _DNS_SAFE_CACHE[h] = (now_m + 60.0, True)
+                            return False
+                        except Exception:
+                            return False
+                    except Exception:
+                        return True
+
+                async def _route_handler(route):
+                    req_url = route.request.url
+                    if await _is_ssrf_subrequest(req_url):
+                        return await route.abort()
+                    if route.request.resource_type == "document":
+                        return await route.continue_()
+                    if block_ads:
+                        low_u = req_url.lower()
+                        if any(bad in low_u for bad in (
+                            "doubleclick", "googlesyndication", "adservice", "popads", "propellerads",
+                            "google-analytics.com", "googletagmanager.com", "facebook.net/en_us/fbevents",
+                            "chart.googleapis.com/chart?cht=qr", "api.qrserver.com/v1/create-qr-code",
+                            "quickchart.io/qr"
+                        )) or route.request.resource_type in ("media", "font", "websocket", "eventsource") or (block_ads and any(td in (route.request.url or "").lower() for td in ("googletagmanager.com", "google-analytics.com", "doubleclick.net", "connect.facebook.net", "hotjar.com", "clarity.ms", "ads-twitter.com"))):
+                            return await route.abort()
+                    return await route.continue_()
+
+                await page.route("**/*", _route_handler)
+
+                trace = []
+
+
+                _log(f"[START] url={url} viewport={viewport_mode}({vw}x{vh}) full_page={full_page} cookies={len(pw_cookies)} is_spa={is_spa}")
+                resp = await page.goto(url, wait_until="domcontentloaded", timeout=25000)
+                if page.url and page.url.startswith(("http://", "https://")):
+                    await _validate_url(page.url)
+                _log(f"[GOTO] status={resp.status if resp else 0} landed={page.url}")
+
+                elapsed_wait = 0
+                step_ms = 850
+                user_wait_ms = max(0, min(int(wait_ms or 0), 20000))
+                min_wait = max(2200 if is_spa else 550, min(user_wait_ms, 15000))
+                max_wait = max(user_wait_ms, 12500) if is_spa else max(user_wait_ms, 1200)
+                target_scroll_steps = max(4, min(20, int(payload.get("scroll_pages") or (12 if is_spa else 4))))
+                spa_max_height = 14000
+                ready_len = 0
+                splash_visible = False
+                scroll_steps_done = 0
+                while elapsed_wait < max_wait:
+                    await page.wait_for_timeout(step_ms)
+                    elapsed_wait += step_ms
+                    # Active incremental scrolling so infinite-scroll SPAs & social feeds load 10-15+ pages cleanly
+                    if not disable_js and full_page and elapsed_wait >= 1200 and scroll_steps_done < target_scroll_steps:
+                        try:
+                            await page.evaluate(
+                                """([step, capH]) => {
+                                    const vh = window.innerHeight || 800;
+                                    const maxY = Math.min(Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0), capH);
+                                    const targetY = Math.min(maxY, (step + 1) * Math.round(vh * 0.92));
+                                    window.scrollTo(0, targetY);
+                                }""",
+                                [scroll_steps_done, spa_max_height if is_spa else 24000],
+                            )
+                            scroll_steps_done += 1
                         except Exception:
                             pass
-                    c1 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
-                    _log(f"[CLEAN-1] clicked={c1.get('clicked', [])[:6]} hidden={c1.get('hidden', 0)} onetap={c1.get('onetap', False)}")
-                    await page.wait_for_timeout(220)
-                    await page.evaluate(EAGER_IMG_JS, 14000 if is_spa else 100000)
-                    c2 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
-                    scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
-                    _log(f"[SCROLL+CLEAN-2] scroll_height={scroll_h}px hidden={c2.get('hidden', 0)}")
+                    if elapsed_wait >= min_wait:
+                        try:
+                            st_info = await page.evaluate(
+                                """() => {
+                                    const txt = (document.body && document.body.innerText) ? document.body.innerText.trim() : '';
+                                    const sp = document.getElementById('splash-screen');
+                                    const spVis = !!(sp && window.getComputedStyle(sp).display !== 'none' && window.getComputedStyle(sp).visibility !== 'hidden');
+                                    const imgs = document.querySelectorAll('main img, article img').length;
+                                    return { len: txt.length, splash: spVis, imgs };
+                                }"""
+                            )
+                            ready_len = int(st_info.get("len", 0))
+                            splash_visible = bool(st_info.get("splash", False))
+                            if not splash_visible and elapsed_wait >= user_wait_ms and (ready_len >= 140 or (is_spa and st_info.get("imgs", 0) >= 3 and ready_len >= 60)):
+                                break
+                        except Exception:
+                            pass
+                if not disable_js and scroll_steps_done > 0:
+                    try:
+                        await page.evaluate("() => window.scrollTo(0, 0)")
+                        await page.wait_for_timeout(250)
+                    except Exception:
+                        pass
+                _log(f"[HYDRATE] waited={elapsed_wait}ms scrolls={scroll_steps_done} text_len={ready_len} splash={splash_visible} ram={_get_container_ram_mb()}MB")
 
-            title = (await page.title()) or ""
-            text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
-            doc_h_raw = int(await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 900, document.documentElement ? document.documentElement.scrollHeight : 900)") or vh)
-            eff_quality = min(quality, 46) if doc_h_raw > 9500 else (min(quality, 54) if doc_h_raw > 6500 else min(quality, 64))
-            shot_kwargs: Dict[str, Any] = {"type": "jpeg", "quality": eff_quality}
-            if full_page:
-                shot_kwargs["full_page"] = True
-                max_clip_h = 14000 if is_spa else 18000
-                if doc_h_raw > max_clip_h:
-                    shot_kwargs["clip"] = {"x": 0, "y": 0, "width": vw, "height": max_clip_h}
-            img_bytes = await page.screenshot(**shot_kwargs)
-            # Anti-Splash-Screen Retry (e.g. 7.5KB Instagram "from Meta" splash screen)
-            if is_spa and len(img_bytes) < 13000:
-                _log(f"[SPLASH-RETRY] Tiny shot ({len(img_bytes)}B) on SPA — waiting 3.5s for hydration...")
-                await page.wait_for_timeout(3500)
+                is_instagram = "instagram.com" in (page.url or url).lower()
                 if not disable_js:
-                    if not is_instagram:
-                        await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
-                    await page.evaluate(EAGER_IMG_JS, 14000 if is_spa else 100000)
-                text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
-                img_bytes = await page.screenshot(**shot_kwargs)
-            http_status = resp.status if resp else 200
-            final_url = page.url
-            if final_url and final_url.startswith(("http://", "https://")):
-                await _validate_url(final_url)
-            ram_now = _get_container_ram_mb()
-            global _SESSION_TX_BYTES
-            _SESSION_TX_BYTES += len(img_bytes)
-            _log(f"[BW-WORKER] [SHOT] status={http_status} shot_kb={len(img_bytes)/1024:.1f}KB q={eff_quality} session_tx={_SESSION_TX_BYTES/1048576:.2f}MB ram={ram_now}MB/512MB title={title[:50]!r}")
+                    if is_instagram:
+                        # SAFE ZERO-CRASH INSTAGRAM HANDLER: Native Playwright clicks ONLY (never hide React root nodes -> zero white screen!)
+                        ig_dismissed = []
+                        for _attempt in range(3):
+                            clicked_this_round = False
+                            for _sel in (
+                                'button:has-text("Decline optional cookies")',
+                                'button:has-text("Allow all cookies")',
+                                'button:has-text("Only allow essential cookies")',
+                                'button:has-text("Not now")',
+                                '[role="button"]:has-text("Not now")',
+                                'div:text-is("Not now")',
+                                'span:text-is("Not now")',
+                                'button:has-text("Not Now")',
+                                '[role="button"]:has-text("Not Now")',
+                                'button:has-text("Continue on web")',
+                                'button[aria-label="Close"]',
+                                '[role="button"][aria-label="Close"]',
+                                'svg[aria-label="Close"]',
+                                '[role="dialog"] button:has(svg)',
+                            ):
+                                try:
+                                    loc = page.locator(_sel).first
+                                    if await loc.is_visible(timeout=700):
+                                        await loc.click(timeout=1500, force=True)
+                                        ig_dismissed.append(_sel)
+                                        clicked_this_round = True
+                                        await page.wait_for_timeout(1200)
+                                        break
+                                except Exception:
+                                    pass
+                            if not clicked_this_round:
+                                try:
+                                    has_save_modal = await page.evaluate("() => (document.body && document.body.innerText || '').toLowerCase().includes('save your login info')")
+                                    if has_save_modal:
+                                        await page.keyboard.press("Escape")
+                                        await page.wait_for_timeout(600)
+                                        await page.mouse.click(vw - 34, 62)
+                                        ig_dismissed.append("close_dialog_x")
+                                        await page.wait_for_timeout(1200)
+                                except Exception:
+                                    pass
+                            if "/accounts/onetap" in (page.url or "").lower():
+                                _log(f"[IG-ONETAP] Navigating back to target {url}")
+                                resp = await page.goto(url, wait_until="domcontentloaded", timeout=22000)
+                                if page.url and page.url.startswith(("http://", "https://")):
+                                    await _validate_url(page.url)
+                                await page.wait_for_timeout(2200)
+                            else:
+                                break
+                        _log(f"[IG-SAFE-CLEAN] native_clicked={ig_dismissed} landed={page.url}")
+                        await page.evaluate(EAGER_IMG_JS, 14000)
+                        scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
+                        _log(f"[IG-SCROLL] scroll_height={scroll_h}px")
+                    else:
+                        if "reddit.com" in (page.url or url).lower():
+                            # Dismiss "View in Reddit app" / xpromo bottom sheet (including Shadow DOM!)
+                            rd_clicks = []
+                            for _rsel in (
+                                'button:has-text("Continue")',
+                                'button[aria-label="Close"]',
+                                'xpromo-app-selector button:has-text("Continue")',
+                                'xpromo-bottom-sheet button[aria-label="Close"]',
+                                'button:has-text("Use App") ~ button',
+                            ):
+                                try:
+                                    loc = page.locator(_rsel).first
+                                    if await loc.is_visible(timeout=350):
+                                        await loc.click(timeout=900)
+                                        rd_clicks.append(_rsel)
+                                        await page.wait_for_timeout(300)
+                                        break
+                                except Exception:
+                                    pass
+                            try:
+                                rd_hidden = await page.evaluate("""() => {
+                                    let hidden = 0;
+                                    const hideSel = 'xpromo-app-selector, xpromo-bottom-sheet, xpromo-nsfw-blocking-modal-desktop, shreddit-app-upsell, shreddit-async-loader[bundlename*="xpromo"], [slot="xpromo"], .XPromoPopup, [data-testid="xpromo-bottom-sheet"], #xpromo-bottom-sheet';
+                                    const st = document.createElement('style');
+                                    st.textContent = hideSel + ' { display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; } body, html { overflow: auto !important; position: static !important; }';
+                                    (document.head || document.documentElement).appendChild(st);
+                                    const killShadow = (root) => {
+                                        if (!root || !root.querySelectorAll) return;
+                                        root.querySelectorAll(hideSel).forEach(el => { el.style.setProperty('display', 'none', 'important'); hidden++; });
+                                        root.querySelectorAll('*').forEach(el => {
+                                            if (el.shadowRoot) {
+                                                el.shadowRoot.querySelectorAll('button, [role="button"]').forEach(b => {
+                                                    const txt = ((b.innerText || b.getAttribute('aria-label') || '') + '').trim().toLowerCase();
+                                                    if (txt === 'close' || txt === 'continue' || txt === '×' || txt === 'x' || txt.includes('continue in browser') || txt.includes('not now')) {
+                                                        try { b.click(); } catch(e) {}
+                                                    }
+                                                });
+                                                killShadow(el.shadowRoot);
+                                            }
+                                        });
+                                    };
+                                    killShadow(document);
+                                    return hidden;
+                                }""")
+                                _log(f"[REDDIT-XPROMO] clicked={rd_clicks} hidden={rd_hidden}")
+                            except Exception:
+                                pass
+                        c1 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
+                        _log(f"[CLEAN-1] clicked={c1.get('clicked', [])[:6]} hidden={c1.get('hidden', 0)} onetap={c1.get('onetap', False)}")
+                        await page.wait_for_timeout(220)
+                        await page.evaluate(EAGER_IMG_JS, 14000 if is_spa else 100000)
+                        c2 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
+                        scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
+                        _log(f"[SCROLL+CLEAN-2] scroll_height={scroll_h}px hidden={c2.get('hidden', 0)}")
 
-            await context.close()
-            context = None
-            gc.collect()
-            if doc_h_raw > 14000 or _get_container_ram_mb() >= _RAM_RECYCLE_MB:
-                _log(f"[RAM-GUARD] RAM {_get_container_ram_mb()}MB >= {_RAM_RECYCLE_MB}MB — recycling Chromium proactively to prevent 512MB OOM")
-                await _close_warm_browser()
+                title = (await page.title()) or ""
+                text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
+                # Dynamic full-length scroll ceiling (Chromium bitmap safe max = 32,000px)
+                max_allowed_h = max(4000, min(32000, int(payload.get("max_height") or 32000)))
+                if not disable_js and full_page:
+                    try:
+                        prev_h = 0
+                        for _scroll_pass in range(24):
+                            cur_h = int(await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)") or vh)
+                            if cur_h >= max_allowed_h or (cur_h == prev_h and _scroll_pass >= 2):
+                                break
+                            prev_h = cur_h
+                            await page.evaluate("(y) => window.scrollTo(0, y)", min(cur_h, max_allowed_h))
+                            await page.wait_for_timeout(180)
+                        await page.evaluate("() => window.scrollTo(0, 0)")
+                        await page.wait_for_timeout(160)
+                    except Exception:
+                        pass
+                doc_h_raw = int(await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 900, document.documentElement ? document.documentElement.scrollHeight : 900)") or vh)
+                eff_quality = (
+                    min(quality, 40) if doc_h_raw > 20000
+                    else (min(quality, 46) if doc_h_raw > 12000 else (min(quality, 56) if doc_h_raw > 5000 else min(quality, 70)))
+                )
+                shot_kwargs: Dict[str, Any] = {"type": "jpeg", "quality": eff_quality}
+                captured_h = doc_h_raw
+                truncated = False
+                if full_page:
+                    shot_kwargs["full_page"] = True
+                    if doc_h_raw > max_allowed_h:
+                        shot_kwargs["clip"] = {"x": 0, "y": 0, "width": vw, "height": max_allowed_h}
+                        captured_h = max_allowed_h
+                        truncated = True
+                else:
+                    captured_h = vh
+                img_bytes = await page.screenshot(**shot_kwargs)
+                # Anti-Splash-Screen Retry (e.g. 7.5KB Instagram "from Meta" splash screen)
+                if is_spa and len(img_bytes) < 13000:
+                    _log(f"[SPLASH-RETRY] Tiny shot ({len(img_bytes)}B) on SPA — waiting 3.5s for hydration...")
+                    await page.wait_for_timeout(3500)
+                    if not disable_js:
+                        if not is_instagram:
+                            await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
+                        await page.evaluate(EAGER_IMG_JS, max_allowed_h)
+                    text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
+                    img_bytes = await page.screenshot(**shot_kwargs)
+                http_status = resp.status if resp else 200
+                final_url = page.url
+                if final_url and final_url.startswith(("http://", "https://")):
+                    await _validate_url(final_url)
+                ram_now = _get_container_ram_mb()
+                global _SESSION_TX_BYTES
+                _SESSION_TX_BYTES += len(img_bytes)
+                _log(f"[BW-WORKER] [SHOT] status={http_status} full_h={doc_h_raw}px captured_h={captured_h}px truncated={truncated} shot_kb={len(img_bytes)/1024:.1f}KB q={eff_quality} session_tx={_SESSION_TX_BYTES/1048576:.2f}MB ram={ram_now}MB/512MB title={title[:50]!r}")
+
+                await context.close()
+                context = None
                 gc.collect()
-        except Exception as exc:
-            _STATS["captures_err"] += 1
-            logger.error("[CAPTURE-ERROR] url=%s err=%s\n%s", url, exc, traceback.format_exc())
-            if context is not None:
-                try:
-                    await context.close()
-                except Exception:
-                    pass
-            # Reset warm browser on unexpected Playwright crash
-            await _close_warm_browser()
-            raise HTTPException(status_code=502, detail=f"Capture failed: {exc}")
+                if doc_h_raw > 14000 or _get_container_ram_mb() >= _RAM_RECYCLE_MB:
+                    _log(f"[RAM-GUARD] RAM {_get_container_ram_mb()}MB >= {_RAM_RECYCLE_MB}MB — recycling Chromium proactively to prevent 512MB OOM")
+                    await _close_warm_browser()
+                    gc.collect()
+                return (img_bytes, title, text, http_status, final_url, doc_h_raw, captured_h, truncated, pw_cookies, cookies_expired_skipped, trace)
+
+            try:
+                img_bytes, title, text, http_status, final_url, doc_h_raw, captured_h, truncated, pw_cookies, cookies_expired_skipped, trace = await asyncio.wait_for(
+                    _execute_capture_inner(),
+                    timeout=_CAPTURE_WATCHDOG_SEC,
+                )
+            except asyncio.TimeoutError:
+                _STATS["captures_err"] += 1
+                logger.error("[CAPTURE-TIMEOUT] url=%s exceeded %.0fs watchdog — recycling Chromium", url, _CAPTURE_WATCHDOG_SEC)
+                if context is not None:
+                    try:
+                        await context.close()
+                    except Exception:
+                        pass
+                await _close_warm_browser()
+                raise HTTPException(status_code=504, detail=f"Capture exceeded {_CAPTURE_WATCHDOG_SEC:.0f}s watchdog")
+            except HTTPException:
+                raise
+            except Exception as exc:
+                _STATS["captures_err"] += 1
+                logger.error("[CAPTURE-ERROR] url=%s err=%s\n%s", url, exc, traceback.format_exc())
+                if context is not None:
+                    try:
+                        await context.close()
+                    except Exception:
+                        pass
+                await _close_warm_browser()
+                raise HTTPException(status_code=502, detail=f"Capture failed: {exc}")
+    finally:
+        _PENDING_QUEUE = max(0, _PENDING_QUEUE - 1)
 
     # Upload outside _BROWSER_LOCK so next capture can start immediately!
     shot_hash = hashlib.sha256(img_bytes).hexdigest()
     prev_hash = str(payload.get("prev_hash") or "").strip().lower()
     prev_shot_url = str(payload.get("prev_screenshot_url") or "").strip()
     unchanged_shot = False
+    upload_err = ""
+    upload_status = "ok"
     if prev_hash and prev_shot_url and prev_hash == shot_hash:
         screenshot_url = prev_shot_url
         unchanged_shot = True
+        upload_status = "dedup_reused"
         _log(f"[HASH-DEDUP] Unchanged shot ({shot_hash[:12]}) — skipped HF S3 upload (0KB tx)")
     else:
-        screenshot_url = await _upload_to_hf_s3(img_bytes, hf_ep, hf_kid, hf_sec, hf_bkt)
+        screenshot_url, upload_err = await _upload_to_hf_s3(img_bytes, hf_ep, hf_kid, hf_sec, hf_bkt)
         if screenshot_url:
+            upload_status = "hf_uploaded"
             _log(f"[HF-UPLOAD] tx={len(img_bytes)/1024:.1f}KB bucket={hf_bkt} url={screenshot_url[:80]}")
+        else:
+            upload_status = upload_err or "hf_upload_failed"
+            _log(f"[HF-UPLOAD-FAIL] reason={upload_status} bytes={len(img_bytes)} bucket={hf_bkt}")
     dur_ms = int((time.time() - t0) * 1000)
-    _log(f"[UPLOAD] hf_s3_url={screenshot_url or 'base64_fallback'} unchanged={unchanged_shot} total_ms={dur_ms}")
+    _log(f"[UPLOAD] status={upload_status} hf_s3_url={screenshot_url or 'none'} unchanged={unchanged_shot} total_ms={dur_ms}")
     _STATS["captures_ok"] += 1
     _STATS["total_active_ms"] += dur_ms
     out: Dict[str, Any] = {
@@ -1647,34 +1940,44 @@ async def capture(request: Request, payload: Dict[str, Any]):
         "http_status": http_status,
         "screenshot_url": screenshot_url,
         "preview_url": screenshot_url,
+        "upload_status": upload_status,
+        "upload_error": upload_err,
         "shot_hash": shot_hash,
         "unchanged_shot": unchanged_shot,
+        "full_page": full_page,
+        "full_height_px": doc_h_raw,
+        "captured_height_px": captured_h,
+        "truncated": truncated,
         "image_bytes_size": len(img_bytes),
-        "text": (text or "")[:15000],
+        "text": (text or "")[:60000],
         "latency_ms": dur_ms,
         "total_active_minutes": round(_STATS["total_active_ms"] / 60000.0, 2),
         "cookies_injected": len(pw_cookies),
+        "cookies_expired_skipped": cookies_expired_skipped,
         "trace": trace,
     }
     if return_base64 or not screenshot_url:
         # Render Free-Tier Bandwidth Guard: if CDN upload failed, cap base64 fallback <= 280KB
         fb_bytes = img_bytes
         if len(fb_bytes) > 280_000:
-            try:
+            def _downscale_sync(raw_b: bytes) -> bytes:
                 from PIL import Image as _PILImage
                 import io as _io
-                _im = _PILImage.open(_io.BytesIO(fb_bytes)).convert("RGB")
+                _im = _PILImage.open(_io.BytesIO(raw_b)).convert("RGB")
                 if _im.width > 480:
-                    _im.thumbnail((480, 4200))
+                    _im.thumbnail((480, 12000))
                 _buf = _io.BytesIO()
                 _im.save(_buf, format="JPEG", quality=42, optimize=True)
-                fb_bytes = _buf.getvalue()
+                return _buf.getvalue()
+            try:
+                fb_bytes = await asyncio.to_thread(_downscale_sync, fb_bytes)
                 _log(f"[BW-GUARD] Downscaled fallback base64 {len(img_bytes)/1024:.1f}KB -> {len(fb_bytes)/1024:.1f}KB to save Render egress")
             except Exception:
                 pass
         if len(fb_bytes) <= 320_000:
             out["image_base64"] = base64.b64encode(fb_bytes).decode("ascii")
         else:
+            out["upload_error"] = out["upload_error"] or "fallback_base64_oversized"
             _log(f"[BW-GUARD] Skipped oversized {len(fb_bytes)/1024:.1f}KB base64 fallback to protect Render bandwidth")
     return out
 
@@ -1708,14 +2011,12 @@ async def api_admin_discord_webhook(request: Request):
         if stagger_s > 0.0:
             async def _delayed_push(delay_sec: float):
                 await asyncio.sleep(delay_sec)
-                async with httpx.AsyncClient(timeout=20.0) as _dcli:
-                    await _push_worker_logs_once(_dcli, force=True)
+                await _push_worker_logs_once(_get_http_client(), force=True)
             asyncio.create_task(_delayed_push(stagger_s))
             if _DISCORD_LAST_STATUS == "idle":
                 globals()["_DISCORD_LAST_STATUS"] = "queued"
         else:
-            async with httpx.AsyncClient(timeout=20.0) as cli:
-                await _push_worker_logs_once(cli, force=True)
+            await _push_worker_logs_once(_get_http_client(), force=True)
     return {"ok": True, **_get_discord_status_dict()}
 
 
@@ -1729,6 +2030,8 @@ async def api_admin_logs_toggle(request: Request):
     except Exception:
         body = {}
     WORKER_LOGS_ENABLED = bool(body.get("enabled", True))
+    if not WORKER_LOGS_ENABLED:
+        _WORKER_LOG_QUEUE.clear()
     logger.info("[ADMIN-CMD] Worker /logs path set to enabled=%s", WORKER_LOGS_ENABLED)
     return {"ok": True, "worker": WORKER_NAME, "logs_enabled": WORKER_LOGS_ENABLED}
 
@@ -1737,48 +2040,81 @@ async def api_admin_logs_toggle(request: Request):
 # UNIFIED /logs PUSH (Replaces Discord spam; pushes batched logs to Trackly)
 # =============================================================================
 _WORKER_LOG_QUEUE: deque = deque(maxlen=500)
-_WORKER_LOG_PUSH_LOCK = threading.Lock() if "threading" in globals() else None
-_TRACKLY_LOGS_URL = (os.getenv("TRACKLY_LOGS_URL") or "").strip()
-if not _TRACKLY_LOGS_URL:
-    _base_t = (os.getenv("TRACKLY_PUBLIC_URL") or os.getenv("TRACKLY_BASE_URL") or "https://visualping.duckdns.org").strip().rstrip("/")
-    _TRACKLY_LOGS_URL = f"{_base_t}/api/internal/worker-logs"
+_base_t_raw = (os.getenv("TRACKLY_URL") or os.getenv("TRACKLY_PUBLIC_URL") or os.getenv("TRACKLY_BASE_URL") or "").split(",")[0].strip().rstrip("/")
+_TRACKLY_LOGS_URL = (os.getenv("TRACKLY_LOGS_URL") or (f"{_base_t_raw}/api/internal/worker-logs" if _base_t_raw else "")).strip()
 
 class _TracklyLogsForwarder(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         try:
+            if not globals().get("WORKER_LOGS_ENABLED", True):
+                return
             wname = os.getenv("RENDER_SERVICE_NAME") or os.getenv("WORKER_NAME") or "Render-Worker"
+            msg = _mask_worker_secrets(self.format(record)[:3000])
             _WORKER_LOG_QUEUE.append({
-                "timestamp": datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d %H:%M:%S"),
-                "ts_epoch": record.created,
-                "level": record.levelname,
+                "timestamp": datetime.now(IST_OFFSET).strftime("%Y-%m-%d %H:%M:%S"),
+                "ts_epoch": round(record.created, 3),
+                "level": record.levelname.upper(),
                 "source": wname,
                 "logger": record.name,
-                "message": self.format(record)[:3000],
+                "message": msg,
             })
         except Exception:
             pass
 
-async def _push_worker_logs_to_trackly():
+async def _push_worker_logs_to_trackly() -> bool:
+    if not globals().get("WORKER_LOGS_ENABLED", True):
+        _WORKER_LOG_QUEUE.clear()
+        return True
     if not _WORKER_LOG_QUEUE or not _TRACKLY_LOGS_URL:
-        return
+        return True
     batch = []
     while _WORKER_LOG_QUEUE and len(batch) < 100:
         batch.append(_WORKER_LOG_QUEUE.popleft())
     if not batch:
-        return
+        return True
     wname = os.getenv("RENDER_SERVICE_NAME") or os.getenv("WORKER_NAME") or "Render-Worker"
     hdrs = {"Content-Type": "application/json"}
-    tok = (os.getenv("RENDER_WORKER_API") or "").strip()
+    tok = _get_active_worker_token()
     if tok:
         hdrs["Authorization"] = f"Bearer {tok}"
+    if _base_t_raw:
+        hdrs["X-Trackly-Origin"] = _base_t_raw
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            await client.post(_TRACKLY_LOGS_URL, json={"worker": wname, "logs": batch}, headers=hdrs)
+        cli = _get_http_client()
+        r = await cli.post(_TRACKLY_LOGS_URL, json={"worker": wname, "logs": batch}, headers=hdrs, timeout=10.0)
+        if r.status_code == 200:
+            try:
+                rj = r.json()
+                if rj.get("logs_enabled") is False:
+                    globals()["WORKER_LOGS_ENABLED"] = False
+                    _WORKER_LOG_QUEUE.clear()
+            except Exception:
+                pass
+            return True
+        if r.status_code in (401, 403, 503):
+            return False
     except Exception:
-        # Put back a small tail on transient failure so logs aren't lost
-        for item in reversed(batch[-20:]):
-            _WORKER_LOG_QUEUE.appendleft(item)
+        pass
+    for item in reversed(batch[-20:]):
+        _WORKER_LOG_QUEUE.appendleft(item)
+    return False
 
+async def _worker_logs_forwarder_loop():
+    backoff = 15.0
+    while True:
+        try:
+            await asyncio.sleep(backoff)
+            ok = await _push_worker_logs_to_trackly()
+            backoff = 15.0 if ok else min(120.0, backoff * 1.8)
+        except asyncio.CancelledError:
+            try:
+                if _WORKER_LOG_QUEUE and globals().get("WORKER_LOGS_ENABLED", True):
+                    await _push_worker_logs_to_trackly()
+            except Exception:
+                pass
+            break
+        except Exception:
+            backoff = min(120.0, backoff * 1.8)
 
 try:
     _tlf = _TracklyLogsForwarder(level=logging.INFO)

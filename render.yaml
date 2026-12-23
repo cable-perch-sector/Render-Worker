@@ -17,3 +17,9 @@ services:
         sync: false
       - key: HF_BUCKET
         value: "trackly"
+      - key: ENABLE_DISCORD_LOGS
+        value: "false"
+      - key: DISCORD_LOGS_ENABLED
+        value: "0"
+      - key: MAX_PENDING_QUEUE
+        value: "4"

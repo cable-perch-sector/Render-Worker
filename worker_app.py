@@ -57,7 +57,7 @@ _DISCORD_LOGS_ENABLED = bool(
     and str(os.getenv("ENABLE_DISCORD_LOGS", "false")).strip().lower() in ("1", "true", "yes", "on")
     and str(os.getenv("DISCORD_LOGS_ENABLED", "0")).strip().lower() in ("1", "true", "yes", "on")
 )
-WORKER_LOGS_ENABLED = str(os.getenv("WORKER_LOGS_ENABLED", "1")).strip().lower() not in ("0", "false", "no", "off")
+WORKER_LOGS_ENABLED = True  # Independent per-worker live logs (always ON)
 _DISCORD_WEBHOOK_DEAD = False
 _DISCORD_CONSECUTIVE_404 = 0
 _DISCORD_SYNC_TASK = None
@@ -173,7 +173,8 @@ class _RenderLoggerProxy:
 logger = _RenderLoggerProxy()
 
 _SESSION_TX_BYTES = 0
-WORKER_LOGS_ENABLED = (os.getenv("WORKER_LOGS_ENABLED") or "true").strip().lower() not in ("0", "false", "no", "off")
+# Independent per-worker live logs: always ON (no Trackly enable/disable needed)
+WORKER_LOGS_ENABLED = True
 app = FastAPI(title="Trackly Render Browser Worker", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
@@ -1448,18 +1449,17 @@ async def api_worker_logs_download(request: Request, keep: int = 0):
 @app.post("/api/logs/config")
 async def api_worker_logs_config(request: Request, payload: Dict[str, Any]):
     _verify_trackly_caller(request)
-    if "logs_enabled" in payload:
-        globals()["WORKER_LOGS_ENABLED"] = bool(payload["logs_enabled"])
-        if not globals()["WORKER_LOGS_ENABLED"]:
-            _WORKER_LOG_QUEUE.clear()
+    # Worker /logs are 100% independent & always ON — ignore any disable flag from Trackly
+    globals()["WORKER_LOGS_ENABLED"] = True
     new_url = str(payload.get("logs_url") or "").strip()
     if new_url.startswith(("http://", "https://")):
         globals()["_TRACKLY_LOGS_URL"] = new_url
-    logger.info("[LOGS-CONFIG] updated enabled=%s forward_url=%s", bool(globals().get("WORKER_LOGS_ENABLED", True)), bool(globals().get("_TRACKLY_LOGS_URL")))
+    logger.info("[LOGS-CONFIG] independent=True always_on=True forward_url_set=%s", bool(globals().get("_TRACKLY_LOGS_URL")))
     return JSONResponse({
         "ok": True,
         "service": WORKER_NAME,
-        "logs_enabled": bool(globals().get("WORKER_LOGS_ENABLED", True)),
+        "logs_enabled": True,
+        "independent": True,
         "forwarding_configured": bool(globals().get("_TRACKLY_LOGS_URL")),
     })
 
@@ -1508,11 +1508,8 @@ async def stats(request: Request):
 @app.post("/api/capture")
 async def capture(request: Request, payload: Dict[str, Any]):
     _verify_trackly_caller(request)
+    # Worker logs are 100% independent & always enabled (Trackly never turns them off).
     if isinstance(payload, dict):
-        if "logs_enabled" in payload:
-            globals()["WORKER_LOGS_ENABLED"] = bool(payload.get("logs_enabled"))
-            if not globals()["WORKER_LOGS_ENABLED"]:
-                _WORKER_LOG_QUEUE.clear()
         _dyn_lurl = str(payload.get("logs_url") or "").strip()
         if _dyn_lurl.startswith(("http://", "https://")) and not globals().get("_TRACKLY_LOGS_URL"):
             globals()["_TRACKLY_LOGS_URL"] = _dyn_lurl
@@ -1956,6 +1953,15 @@ async def capture(request: Request, payload: Dict[str, Any]):
     _log(f"[UPLOAD] status={upload_status} hf_s3_url={screenshot_url or 'none'} unchanged={unchanged_shot} total_ms={dur_ms}")
     _STATS["captures_ok"] += 1
     _STATS["total_active_ms"] += dur_ms
+    fallback_b64 = ""
+    if (not screenshot_url) and img_bytes:
+        try:
+            _fb_bytes = await asyncio.to_thread(_downscale_sync, img_bytes)
+            if _fb_bytes:
+                fallback_b64 = base64.b64encode(_fb_bytes).decode("ascii")
+                _log(f"[HF-FALLBACK-B64] Direct HF S3 upload unavailable ({upload_status}); returning compressed {len(_fb_bytes)/1024:.1f}KB JPEG fallback to Trackly Core")
+        except Exception as _fb_e:
+            _log(f"[HF-FALLBACK-ERR] {type(_fb_e).__name__}: {_fb_e}")
     out: Dict[str, Any] = {
         "ok": True,
         "worker": WORKER_NAME,
@@ -1964,6 +1970,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
         "http_status": http_status,
         "screenshot_url": screenshot_url,
         "preview_url": screenshot_url,
+        "image_base64": fallback_b64,
         "upload_status": upload_status,
         "upload_error": upload_err,
         "shot_hash": shot_hash,
@@ -2047,17 +2054,11 @@ async def api_admin_discord_webhook(request: Request):
 @app.post("/api/admin/logs-toggle")
 async def api_admin_logs_toggle(request: Request):
     global WORKER_LOGS_ENABLED
-    auth_hdr = (request.headers.get("authorization") or "").strip()
     _verify_trackly_caller(request)
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    WORKER_LOGS_ENABLED = bool(body.get("enabled", True))
-    if not WORKER_LOGS_ENABLED:
-        _WORKER_LOG_QUEUE.clear()
-    logger.info("[ADMIN-CMD] Worker /logs path set to enabled=%s", WORKER_LOGS_ENABLED)
-    return {"ok": True, "worker": WORKER_NAME, "logs_enabled": WORKER_LOGS_ENABLED}
+    # Render Workers manage their own /logs independently — never disable from Trackly
+    WORKER_LOGS_ENABLED = True
+    logger.info("[ADMIN-CMD] Ignored external toggle — worker /logs remain independently ON")
+    return {"ok": True, "worker": WORKER_NAME, "logs_enabled": True, "independent": True}
 
 
 # =============================================================================
@@ -2109,9 +2110,8 @@ async def _push_worker_logs_to_trackly() -> bool:
         if r.status_code == 200:
             try:
                 rj = r.json()
-                if rj.get("logs_enabled") is False:
-                    globals()["WORKER_LOGS_ENABLED"] = False
-                    _WORKER_LOG_QUEUE.clear()
+                # Keep worker's own /logs 100% independent & always ON regardless of Trackly toggle
+                pass
             except Exception:
                 pass
             return True

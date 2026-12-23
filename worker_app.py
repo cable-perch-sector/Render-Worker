@@ -993,28 +993,28 @@ async def _discord_worker_logs_loop():
                 pass
 
 
-@asynccontextmanager
-async def _worker_lifespan(_app: FastAPI):
-    global _DISCORD_SYNC_TASK, _HTTP_CLIENT
-    logger.info("[BOOT] Trackly Render Worker v11 CDN-v3 LIVE | auth=%s | cdn_v3=%s | log_webhook=discord_3m_patch | max_warm_uses=%s | ram_guard=%.0fMB | idle_close=%.0fs", bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER, _RAM_RECYCLE_MB, _IDLE_CLOSE_SECONDS)
-    _DISCORD_SYNC_TASK = asyncio.create_task(_discord_worker_logs_loop())
-    reaper_task = asyncio.create_task(_idle_browser_reaper_loop())
-    try:
-        yield
-    finally:
-        reaper_task.cancel()
-        if _DISCORD_SYNC_TASK:
-            _DISCORD_SYNC_TASK.cancel()
-        logger.info("[SHUTDOWN] Closing warm Chromium browser & HTTP client cleanly...")
-        await _close_warm_browser()
-        try:
-            if _HTTP_CLIENT is not None and not _HTTP_CLIENT.is_closed:
-                await _HTTP_CLIENT.aclose()
-                _HTTP_CLIENT = None
-        except Exception:
-            pass
+@app.on_event("startup")
+async def _worker_startup():
+    global _DISCORD_SYNC_TASK
+    logger.info("[BOOT] Trackly Render Worker v11 CDN-v3 LIVE | worker=%s | auth=%s | cdn_v3=%s | log_webhook=discord_3m_patch | max_warm_uses=%s | ram_guard=%.0fMB | idle_close=%.0fs", WORKER_NAME, bool(RENDER_WORKER_API), bool(CF_B2_WORKER_URL and CF_B2_API_TOKEN), _MAX_USES_PER_BROWSER, _RAM_RECYCLE_MB, _IDLE_CLOSE_SECONDS)
+    if _DISCORD_SYNC_TASK is None or _DISCORD_SYNC_TASK.done():
+        _DISCORD_SYNC_TASK = asyncio.create_task(_discord_worker_logs_loop())
+    asyncio.create_task(_idle_browser_reaper_loop())
 
-app.router.lifespan_context = _worker_lifespan
+
+@app.on_event("shutdown")
+async def _worker_shutdown():
+    global _HTTP_CLIENT, _DISCORD_SYNC_TASK
+    if _DISCORD_SYNC_TASK:
+        _DISCORD_SYNC_TASK.cancel()
+    logger.info("[SHUTDOWN] Closing warm Chromium browser & HTTP client cleanly...")
+    await _close_warm_browser()
+    try:
+        if _HTTP_CLIENT is not None and not _HTTP_CLIENT.is_closed:
+            await _HTTP_CLIENT.aclose()
+            _HTTP_CLIENT = None
+    except Exception:
+        pass
 
 
 def _build_cdn_v3_headers(method: str, path: str, token: str, require_hmac: bool = False) -> Dict[str, str]:
@@ -1079,7 +1079,7 @@ async def _upload_to_cf_b2(
                 continue
             ct = (resp.headers.get("content-type") or "").lower()
             if resp.status_code not in (200, 201) or "json" not in ct:
-                logger.warning("[CDN-V3-ERR] attempt=%d status=%s ct=%s", attempt + 1, resp.status_code, ct)
+                logger.warning("[CDN-V3-ERR] attempt=%d status=%s ct=%s bucket=%s backend=%s body=%r", attempt + 1, resp.status_code, ct, bucket, backend, (resp.text or "")[:180])
                 if resp.status_code in (500, 502, 504) and attempt < 2:
                     await asyncio.sleep(1.2)
                     continue
@@ -1090,6 +1090,7 @@ async def _upload_to_cf_b2(
             if signed_url.startswith("/"):
                 signed_url = f"{base}{signed_url}"
             if signed_url:
+                logger.info("[CDN-V3-OK] uploaded %s (%.1fKB) -> signed_url=%s", fname, len(img_bytes)/1024.0, signed_url[:80])
                 return signed_url
 
             file_id = str(j.get("id") or file_obj.get("id") or j.get("token") or file_obj.get("token") or "").strip()

@@ -273,7 +273,7 @@ def _verify_trackly_caller(request: Request):
 _BROWSER_LOCK = asyncio.Semaphore(1)
 _PENDING_QUEUE = 0
 _MAX_PENDING_QUEUE = max(1, min(16, int(os.getenv("MAX_PENDING_QUEUE") or "4")))
-_CAPTURE_WATCHDOG_SEC = max(20.0, min(60.0, float(os.getenv("CAPTURE_WATCHDOG_SEC") or "45")))
+_CAPTURE_WATCHDOG_SEC = max(25.0, min(60.0, float(os.getenv("CAPTURE_WATCHDOG_SEC") or "55")))
 _DNS_SAFE_CACHE: Dict[str, Tuple[float, bool]] = {}
 _BG_TASKS: List[asyncio.Task] = []
 _START_MONO = time.time()
@@ -1729,8 +1729,25 @@ async def capture(request: Request, payload: Dict[str, Any]):
                 trace = []
 
 
+                try:
+                    _is_mob_hdr = "1" if viewport_mode == "mobile" else "0"
+                    _plat_hdr = '"Android"' if viewport_mode == "mobile" else '"Windows"'
+                    await page.set_extra_http_headers({
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                        "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8,hi;q=0.7",
+                        "Sec-CH-UA": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+                        "Sec-CH-UA-Mobile": f"?{_is_mob_hdr}",
+                        "Sec-CH-UA-Platform": _plat_hdr,
+                        "Upgrade-Insecure-Requests": "1",
+                    })
+                except Exception:
+                    pass
                 _log(f"[START] url={url} viewport={viewport_mode}({vw}x{vh}) full_page={full_page} cookies={len(pw_cookies)} is_spa={is_spa}")
-                resp = await page.goto(url, wait_until="domcontentloaded", timeout=25000)
+                try:
+                    resp = await page.goto(url, wait_until="domcontentloaded", timeout=18000)
+                except Exception as _ge:
+                    _log(f"[GOTO-PARTIAL] url={url} err={type(_ge).__name__} -> capturing rendered DOM")
+                    resp = None
                 if page.url and page.url.startswith(("http://", "https://")):
                     await _validate_url(page.url)
                 _log(f"[GOTO] status={resp.status if resp else 0} landed={page.url}")
@@ -1755,7 +1772,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
                             _retry_url = _retry_url.replace("https://", "https://www.", 1)
                         if _retry_url != page.url:
                             try:
-                                resp = await page.goto(_retry_url, wait_until="domcontentloaded", timeout=15000)
+                                resp = await page.goto(_retry_url, wait_until="domcontentloaded", timeout=12000)
                                 _log(f"[WAF-RETRY] status={resp.status if resp else 0} landed={page.url}")
                             except Exception:
                                 pass

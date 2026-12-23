@@ -137,49 +137,23 @@ def _mask_worker_secrets(text: str) -> str:
         return s if "${" in s else "Bearer ${BEARER_TOKEN}"
     out = re.sub(r"Bearer\s+[A-Za-z0-9_\-.:]{10,}", _bearer_sub, out, flags=re.I)
     out = re.sub(r"(token|secret|password|api_key)=([^&\s\"']+)", lambda m: m.group(0) if "${" in m.group(0) else f"{m.group(1)}=${{{m.group(1).upper()}_VALUE}}", out, flags=re.I)
+    out = re.sub(r"(X-Amz-(?:Credential|Signature|Security-Token|Date))=([^&\s\"']+)", r"\1=[REDACTED]", out, flags=re.I)
+    out = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[EMAIL_REDACTED]", out)
     return out
 
 
 def _emit_render_log(level: str, msg: str) -> str:
-    """Writes immediately to unbuffered stdout, local /logs ring buffer, AND Trackly unified /logs queue."""
-    now_dt = datetime.now(IST_OFFSET)
-    ts = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    """Writes immediately to unbuffered stdout AND in-memory ring buffer for /logs & /logs.txt."""
+    ts = datetime.now(IST_OFFSET).strftime("%Y-%m-%d %H:%M:%S")
     safe_msg = _mask_worker_secrets(msg)
     global _LOG_SEQ
-    raw_lvl = str(level or "INFO").upper()
-    norm_lvl = "WARNING" if raw_lvl == "WARN" else raw_lvl
-    line = f"[{ts}] [{norm_lvl}] [{WORKER_NAME}] {safe_msg}"
-    # Keep routine [HEALTH] OK on stdout only so buffers stay reserved for captures & bugs
-    if not (norm_lvl == "INFO" and safe_msg.startswith("[HEALTH] OK")):
+    lvl = str(level or "INFO").upper()
+    line = f"[{ts}] [{lvl}] [{WORKER_NAME}] {safe_msg}"
+    # Keep routine [HEALTH] OK on stdout only so Hooklistener 50-request history stays reserved for captures & bugs
+    if not (lvl == "INFO" and safe_msg.startswith("[HEALTH] OK")):
         _LOG_SEQ += 1
-        _LOG_RING.append((_LOG_SEQ, norm_lvl, line))
-        # Also feed local /api/logs ring buffer AND Trackly unified /api/internal/worker-logs forwarder queue!
-        try:
-            ring = globals().get("_WORKER_LOGS_RING")
-            if ring is not None and globals().get("WORKER_LOGS_ENABLED", True):
-                globals()["_WORKER_LOG_SEQ"] = int(globals().get("_WORKER_LOG_SEQ", 0)) + 1
-                redacted = re.sub(r"(cookie|password|secret|api_key|token)\s*[:=]\s*[^\s;,&\"']+", r"\1=[REDACTED]", safe_msg[:2000], flags=re.I)
-                ring.append({
-                    "id": globals()["_WORKER_LOG_SEQ"],
-                    "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "ts_epoch": round(time.time(), 3),
-                    "source": WORKER_NAME,
-                    "level": norm_lvl,
-                    "logger": "worker_app",
-                    "message": redacted,
-                })
-            q = globals().get("_WORKER_LOG_QUEUE")
-            if q is not None and globals().get("WORKER_LOGS_ENABLED", True):
-                q.append({
-                    "timestamp": ts,
-                    "ts_epoch": round(time.time(), 3),
-                    "level": norm_lvl,
-                    "source": WORKER_NAME,
-                    "logger": "worker_app",
-                    "message": safe_msg[:3000],
-                })
-        except Exception:
-            pass
+        _LOG_RING.append((_LOG_SEQ, lvl, line))
+    # Rate-limit safe: errors are batched cleanly in the 3-min in-place PATCH cycle
     try:
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
@@ -251,10 +225,6 @@ def _extract_host_only(val: str) -> str:
     parsed = urlparse(raw if "://" in raw else f"https://{raw}")
     return (parsed.hostname or "").strip().lower()
 
-
-def _get_allowed_trackly_hosts() -> set:
-    return {_extract_host_only(u) for u in _get_allowed_origins() if _extract_host_only(u)}
-
 def _verify_trackly_caller(request: Request):
     """Domain-only TRACKLY_URL verification — no API token required.
     Accepts requests only when X-Trackly-Origin / Origin / Referer matches
@@ -278,7 +248,7 @@ def _verify_trackly_caller(request: Request):
 _BROWSER_LOCK = asyncio.Semaphore(1)
 _PENDING_QUEUE = 0
 _MAX_PENDING_QUEUE = max(1, min(16, int(os.getenv("MAX_PENDING_QUEUE") or "4")))
-_CAPTURE_WATCHDOG_SEC = max(20.0, min(90.0, float(os.getenv("CAPTURE_WATCHDOG_SEC") or "55")))
+_CAPTURE_WATCHDOG_SEC = max(15.0, min(60.0, float(os.getenv("CAPTURE_WATCHDOG_SEC") or "35")))
 _DNS_SAFE_CACHE: Dict[str, Tuple[float, bool]] = {}
 _BG_TASKS: List[asyncio.Task] = []
 _START_MONO = time.time()
@@ -300,8 +270,8 @@ def _get_http_client() -> httpx.AsyncClient:
     return _HTTP_CLIENT
 
 _MAX_USES_PER_BROWSER = int(os.getenv("MAX_USES_PER_BROWSER") or "2")
-_RAM_RECYCLE_MB = float(os.getenv("RAM_RECYCLE_MB") or "220")
-_IDLE_CLOSE_SECONDS = float(os.getenv("BROWSER_IDLE_CLOSE_SECONDS") or "35")
+_RAM_RECYCLE_MB = float(os.getenv("RAM_RECYCLE_MB") or "190")
+_IDLE_CLOSE_SECONDS = float(os.getenv("BROWSER_IDLE_CLOSE_SECONDS") or "25")
 
 
 def _get_total_tree_rss_mb() -> float:
@@ -350,55 +320,7 @@ LOW_MEM_CHROMIUM_ARGS = [
     "--aggressive-cache-discard",
     "--disable-accelerated-2d-canvas",
     "--disable-canvas-aa",
-    "--font-render-hinting=none",
 ]
-
-FAST_SCREENSHOT_CSS = """
-*, *::before, *::after {
-  animation-duration: 0s !important;
-  animation-delay: 0s !important;
-  transition-duration: 0s !important;
-  transition-delay: 0s !important;
-  scroll-behavior: auto !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-"""
-
-_LOCATION_PROFILES = {
-    "india": ("en-IN", "Asia/Kolkata"),
-    "mumbai": ("en-IN", "Asia/Kolkata"),
-    "bangalore": ("en-IN", "Asia/Kolkata"),
-    "delhi": ("en-IN", "Asia/Kolkata"),
-    "us": ("en-US", "America/New_York"),
-    "usa": ("en-US", "America/New_York"),
-    "united states": ("en-US", "America/New_York"),
-    "virginia": ("en-US", "America/New_York"),
-    "oregon": ("en-US", "America/Los_Angeles"),
-    "california": ("en-US", "America/Los_Angeles"),
-    "uk": ("en-GB", "Europe/London"),
-    "london": ("en-GB", "Europe/London"),
-    "united kingdom": ("en-GB", "Europe/London"),
-    "europe": ("en-GB", "Europe/Berlin"),
-    "germany": ("de-DE", "Europe/Berlin"),
-    "frankfurt": ("de-DE", "Europe/Berlin"),
-    "singapore": ("en-SG", "Asia/Singapore"),
-    "japan": ("ja-JP", "Asia/Tokyo"),
-    "tokyo": ("ja-JP", "Asia/Tokyo"),
-    "australia": ("en-AU", "Australia/Sydney"),
-    "sydney": ("en-AU", "Australia/Sydney"),
-    "canada": ("en-CA", "America/Toronto"),
-}
-
-def _resolve_location_profile(loc_raw: str) -> Tuple[str, str]:
-    s = (loc_raw or "").strip().lower()
-    if not s or s == "auto":
-        return ("en-US", "Asia/Kolkata")
-    for k, prof in _LOCATION_PROFILES.items():
-        if k in s:
-            return prof
-    return ("en-US", "Asia/Kolkata")
-
 
 STEALTH_INIT_JS = r"""
 (() => {
@@ -830,12 +752,12 @@ async def _close_warm_browser():
     _PW_STATE["last_used_ts"] = 0.0
     try:
         if br is not None:
-            await asyncio.wait_for(br.close(), timeout=4.0)
+            await br.close()
     except Exception:
         pass
     try:
         if pw is not None:
-            await asyncio.wait_for(pw.stop(), timeout=4.0)
+            await pw.stop()
     except Exception:
         pass
     gc.collect()
@@ -1221,20 +1143,6 @@ async def _discord_worker_logs_loop():
 @asynccontextmanager
 async def _worker_lifespan(_app: FastAPI):
     global _DISCORD_SYNC_TASK, _BG_TASKS
-    try:
-        _loop = asyncio.get_running_loop()
-        _orig_exc_handler = _loop.get_exception_handler()
-        def _quiet_pw_exc_handler(loop, context):
-            exc = context.get("exception")
-            if isinstance(exc, asyncio.InvalidStateError) and "Connection.run" in str(context.get("future") or ""):
-                return
-            if _orig_exc_handler:
-                _orig_exc_handler(loop, context)
-            else:
-                loop.default_exception_handler(context)
-        _loop.set_exception_handler(_quiet_pw_exc_handler)
-    except Exception:
-        pass
     logger.info(
         "[BOOT] Trackly Render Worker LIVE | worker=%s | auth=%s | hf_s3=%s | logs_push=%s | discord_logs=%s | max_queue=%s | watchdog=%.0fs | ram_guard=%.0fMB | idle_close=%.0fs",
         WORKER_NAME,
@@ -1314,141 +1222,6 @@ def _hf_signing_key(secret_key: str, date_stamp: str) -> bytes:
     return _hf_hmac(k_service, "aws4_request")
 
 
-_HF_RATE_LIMIT_UNTIL: float = 0.0
-_HF_UPLOAD_SEM: Optional[asyncio.Semaphore] = None
-
-
-def _get_hf_upload_sem() -> asyncio.Semaphore:
-    global _HF_UPLOAD_SEM
-    if _HF_UPLOAD_SEM is None:
-        _HF_UPLOAD_SEM = asyncio.Semaphore(2)
-    return _HF_UPLOAD_SEM
-
-
-def _parse_hf_retry_after(resp: httpx.Response, default_sec: float = 2.0) -> float:
-    raw = (resp.headers.get("Retry-After") or "").strip()
-    if raw:
-        try:
-            return max(1.0, min(60.0, float(raw)))
-        except Exception:
-            pass
-    # Parse Hugging Face RateLimit header: "api";r=0;t=42
-    rl = (resp.headers.get("RateLimit") or "").strip()
-    if rl:
-        m_t = re.search(r";\s*t=(\d+)", rl)
-        m_r = re.search(r";\s*r=(\d+)", rl)
-        if m_r and int(m_r.group(1)) <= 2 and m_t:
-            return max(1.0, min(60.0, float(m_t.group(1)) + 0.5))
-    return default_sec
-
-
-def _update_hf_rate_limit_state(resp: httpx.Response) -> None:
-    global _HF_RATE_LIMIT_UNTIL
-    try:
-        if resp.status_code in (429, 503):
-            wait_s = _parse_hf_retry_after(resp, default_sec=4.0)
-            _HF_RATE_LIMIT_UNTIL = max(_HF_RATE_LIMIT_UNTIL, time.monotonic() + wait_s)
-            return
-        rl = (resp.headers.get("RateLimit") or "").strip()
-        if rl:
-            m_r = re.search(r";\s*r=(\d+)", rl)
-            m_t = re.search(r";\s*t=(\d+)", rl)
-            if m_r and int(m_r.group(1)) <= 5 and m_t:
-                _HF_RATE_LIMIT_UNTIL = max(_HF_RATE_LIMIT_UNTIL, time.monotonic() + min(15.0, float(m_t.group(1)) * 0.25))
-    except Exception:
-        pass
-
-
-def _downscale_jpeg_sync(raw_b: bytes, max_bytes: int = 380_000) -> bytes:
-    """Iteratively downscales/compresses JPEG bytes so fallback base64 ALWAYS fits safely under Render bandwidth guard."""
-    if not raw_b or len(raw_b) <= max_bytes:
-        return raw_b
-    from PIL import Image as _PILImage
-    import io as _io
-    _im = _PILImage.open(_io.BytesIO(raw_b)).convert("RGB")
-    for max_w, max_h, qual in (
-        (600, 10000, 56),
-        (520, 8000, 46),
-        (460, 6500, 38),
-        (400, 5000, 32),
-        (360, 3600, 28),
-    ):
-        work = _im.copy()
-        if work.width > max_w or work.height > max_h:
-            work.thumbnail((max_w, max_h))
-        buf = _io.BytesIO()
-        work.save(buf, format="JPEG", quality=qual, optimize=True)
-        out_b = buf.getvalue()
-        if len(out_b) <= max_bytes:
-            return out_b
-    return out_b
-
-
-def _is_valid_hf_presigned_url(u: str) -> bool:
-    s = (u or "").strip()
-    if not s.startswith("https://"):
-        return False
-    try:
-        host = (urlparse(s).hostname or "").lower()
-        return host == "s3.hf.co" or host.endswith(".s3.hf.co")
-    except Exception:
-        return False
-
-
-async def _upload_via_presigned_put(
-    img_bytes: bytes,
-    presigned_put_url: str,
-    presigned_get_url: str,
-) -> Tuple[str, str]:
-    """Uploads snapshot directly to HF S3 using a short-lived SigV4 presigned PUT URL minted by Trackly Core (zero secrets on worker)."""
-    if not img_bytes:
-        return "", "empty_image"
-    if not (_is_valid_hf_presigned_url(presigned_put_url) and _is_valid_hf_presigned_url(presigned_get_url)):
-        return "", "hf_invalid_presigned_url"
-    if len(img_bytes) > HF_MAX_FILE_BYTES:
-        return "", "hf_size_limit"
-
-    global _HF_RATE_LIMIT_UNTIL
-    client = _get_http_client()
-    async with _get_hf_upload_sem():
-        now_m = time.monotonic()
-        if _HF_RATE_LIMIT_UNTIL > now_m:
-            wait_s = min(10.0, _HF_RATE_LIMIT_UNTIL - now_m)
-            if wait_s > 0.05:
-                logger.info("[HF-S3-RL] Pacing presigned PUT by %.1fs to respect HF rate limit", wait_s)
-                await asyncio.sleep(wait_s)
-        for attempt in range(3):
-            try:
-                resp = await client.put(
-                    presigned_put_url,
-                    headers={"Content-Type": "image/jpeg"},
-                    content=img_bytes,
-                )
-                _update_hf_rate_limit_state(resp)
-                if resp.status_code in (200, 201, 204):
-                    logger.info("[HF-S3-OK] presigned PUT uploaded (%.1fKB) -> HF S3 (7d signed URL)", len(img_bytes) / 1024.0)
-                    return presigned_get_url, ""
-                if resp.status_code in (429, 503) and attempt < 2:
-                    wait_s = _parse_hf_retry_after(resp, default_sec=1.5 * (attempt + 1))
-                    logger.warning("[HF-S3-RL] presigned PUT HTTP %s (attempt=%d) — backing off %.1fs", resp.status_code, attempt + 1, wait_s)
-                    await asyncio.sleep(min(12.0, wait_s + random.uniform(0.2, 0.8)))
-                    continue
-                if resp.status_code in (500, 502, 504) and attempt < 2:
-                    await asyncio.sleep(1.2 * (attempt + 1))
-                    continue
-                err_code = f"hf_presigned_http_{resp.status_code}"
-                logger.warning("[HF-S3-ERR] presigned PUT attempt=%d status=%s body=%r", attempt + 1, resp.status_code, (resp.text or "")[:160])
-                return "", err_code
-            except Exception as exc:
-                err_code = f"hf_presigned_{type(exc).__name__}"
-                logger.warning("[HF-S3-ERR] presigned PUT attempt=%d %s: %s", attempt + 1, type(exc).__name__, str(exc)[:140])
-                if attempt < 1:
-                    await asyncio.sleep(0.8)
-                else:
-                    return "", err_code
-    return "", "hf_presigned_failed"
-
-
 async def _upload_to_hf_s3(
     img_bytes: bytes,
     hf_endpoint: str,
@@ -1511,16 +1284,9 @@ async def _upload_to_hf_s3(
                 "x-amz-content-sha256": sha256_hex,
                 "Authorization": f"AWS4-HMAC-SHA256 Credential={hf_key_id}/{cred_scope}, SignedHeaders={signed_headers}, Signature={sig}",
             }
-            now_m = time.monotonic()
-            if _HF_RATE_LIMIT_UNTIL > now_m:
-                await asyncio.sleep(min(10.0, _HF_RATE_LIMIT_UNTIL - now_m))
-            async with _get_hf_upload_sem():
-                resp = await client.put(f"{origin}{canonical_uri}", headers=headers, content=img_bytes)
-            _update_hf_rate_limit_state(resp)
+            resp = await client.put(f"{origin}{canonical_uri}", headers=headers, content=img_bytes)
             if resp.status_code in (503, 429) and attempt < 2:
-                wait_s = _parse_hf_retry_after(resp, default_sec=1.5 * (attempt + 1))
-                logger.warning("[HF-S3-RL] direct PUT HTTP %s (attempt=%d) — backing off %.1fs", resp.status_code, attempt + 1, wait_s)
-                await asyncio.sleep(min(12.0, wait_s + random.uniform(0.2, 0.8)))
+                await asyncio.sleep(1.2 * (attempt + 1))
                 continue
             if resp.status_code in (200, 201, 204):
                 # Generate 7-day (604,800s) SigV4 presigned GET URL
@@ -1765,14 +1531,18 @@ async def capture(request: Request, payload: Dict[str, Any]):
     # Worker logs are 100% independent & always enabled (Trackly never turns them off).
     if isinstance(payload, dict):
         _dyn_lurl = str(payload.get("logs_url") or "").strip()
-        if _dyn_lurl.startswith(("http://", "https://")):
+        if _dyn_lurl.startswith(("http://", "https://")) and not globals().get("_TRACKLY_LOGS_URL"):
             globals()["_TRACKLY_LOGS_URL"] = _dyn_lurl
     _req_orig = (request.headers.get("x-trackly-origin") or request.headers.get("origin") or "direct").strip()
-    logger.info("[REQ-IN] /api/capture origin=%s url=%s vp=%s full=%s hf_bucket=%s ram=%.1fMB", _req_orig, str(payload.get("url") or "")[:90], payload.get("viewport", "mobile"), bool(payload.get("full_page", True)), payload.get("hf_bucket") or HF_BUCKET, _get_container_ram_mb())
+    logger.info("[REQ-IN] /api/capture origin=%s url=%s vp=%s full=%s hf_bucket=%s ram=%.1fMB", _req_orig, str(payload.get("url") or "")[:90], payload.get("viewport", "desktop"), bool(payload.get("full_page", True)), payload.get("hf_bucket") or HF_BUCKET, _get_container_ram_mb())
     url = await _validate_url(str(payload.get("url") or ""))
-    viewport_mode = str(payload.get("viewport") or ("mobile" if payload.get("mobile", True) else "desktop")).strip().lower()
-    if viewport_mode not in ("mobile", "tablet", "desktop"):
-        viewport_mode = "mobile"
+    _raw_vp = str(payload.get("viewport") or "").strip().lower()
+    if _raw_vp in ("mobile", "tablet", "desktop"):
+        viewport_mode = _raw_vp
+    elif "mobile" in payload:
+        viewport_mode = "mobile" if bool(payload.get("mobile")) else "desktop"
+    else:
+        viewport_mode = "desktop"
     mobile = viewport_mode == "mobile"
     full_page = bool(payload.get("full_page", True))
     disable_js = bool(payload.get("disable_js", False))
@@ -1787,11 +1557,15 @@ async def capture(request: Request, payload: Dict[str, Any]):
     cookie_str = str(payload.get("cookies") or "").strip()
     cookie_objects = payload.get("cookie_objects")
     has_cookies = bool(cookie_str or (isinstance(cookie_objects, list) and len(cookie_objects) > 0))
+    _low_u = url.lower()
     is_spa = any(
-        d in url.lower() for d in ("x.com", "twitter.com", "instagram.com", "threads.net", "reddit.com", "youtube.com", "tiktok.com", "linkedin.com", "facebook.com")
+        d in _low_u for d in ("x.com", "twitter.com", "instagram.com", "threads.net", "reddit.com", "youtube.com", "tiktok.com", "linkedin.com", "facebook.com")
     )
-    default_wait = 4200 if is_spa else 1100
-    wait_ms = max(400, min(15000, int(payload.get("wait_ms") or default_wait)))
+    is_fast_ssr = ("news.ycombinator.com" in _low_u) or ("github.com/" in _low_u and "/releases" in _low_u)
+    default_wait = 3800 if is_spa else (900 if is_fast_ssr else 1100)
+    wait_ms = max(300, min(12000, int(payload.get("wait_ms") or default_wait)))
+    if is_fast_ssr:
+        wait_ms = min(wait_ms, 1500)
 
     global _PENDING_QUEUE
     if _PENDING_QUEUE >= _MAX_PENDING_QUEUE:
@@ -1834,7 +1608,6 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     "Sec-CH-UA-Platform": '"Android"' if mobile else '"Windows"',
                     "Accept-Language": "en-US,en;q=0.9",
                 }
-                _ctx_locale, _ctx_tz = _resolve_location_profile(str(payload.get("location") or payload.get("check_from") or "Auto"))
                 context = await browser.new_context(
                     viewport={"width": vw, "height": vh},
                     device_scale_factor=1.0,
@@ -1843,8 +1616,8 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     java_script_enabled=not disable_js,
                     user_agent=ua,
                     extra_http_headers=ch_headers,
-                    locale=_ctx_locale,
-                    timezone_id=_ctx_tz,
+                    locale="en-US",
+                    timezone_id="Asia/Kolkata",
                 )
                 await context.add_init_script(STEALTH_INIT_JS)
 
@@ -1898,30 +1671,21 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     except Exception:
                         return True
 
-                _target_host_safe = (urlparse(url).hostname or "").strip().lower()
-                if _target_host_safe:
-                    _DNS_SAFE_CACHE[_target_host_safe] = (time.monotonic() + 180.0, True)
-
                 async def _route_handler(route):
                     req_url = route.request.url
-                    rtype = route.request.resource_type
-                    # Block heavy non-essential resources & known ad/tracker/popunder domains FIRST (0 DNS overhead!)
-                    if rtype != "document" and block_ads:
-                        if rtype in ("media", "font", "websocket", "eventsource"):
-                            return await route.abort()
+                    if await _is_ssrf_subrequest(req_url):
+                        return await route.abort()
+                    if route.request.resource_type == "document":
+                        return await route.continue_()
+                    if block_ads:
                         low_u = req_url.lower()
                         if any(bad in low_u for bad in (
                             "doubleclick", "googlesyndication", "adservice", "popads", "propellerads",
-                            "popcash", "adsterra", "exoclick", "juicyads", "trafficjunky", "monetag",
-                            "histats", "yandex.ru/metrika", "mc.yandex", "onesignal.com", "pushengage",
                             "google-analytics.com", "googletagmanager.com", "facebook.net/en_us/fbevents",
-                            "connect.facebook.net", "hotjar.com", "clarity.ms", "ads-twitter.com",
                             "chart.googleapis.com/chart?cht=qr", "api.qrserver.com/v1/create-qr-code",
                             "quickchart.io/qr"
-                        )):
+                        )) or route.request.resource_type in ("media", "font", "websocket", "eventsource") or (block_ads and any(td in (route.request.url or "").lower() for td in ("googletagmanager.com", "google-analytics.com", "doubleclick.net", "connect.facebook.net", "hotjar.com", "clarity.ms", "ads-twitter.com"))):
                             return await route.abort()
-                    if await _is_ssrf_subrequest(req_url):
-                        return await route.abort()
                     return await route.continue_()
 
                 await page.route("**/*", _route_handler)
@@ -1929,28 +1693,8 @@ async def capture(request: Request, payload: Dict[str, Any]):
                 trace = []
 
 
-                _cap_deadline = time.monotonic() + max(25.0, _CAPTURE_WATCHDOG_SEC - 7.0)
                 _log(f"[START] url={url} viewport={viewport_mode}({vw}x{vh}) full_page={full_page} cookies={len(pw_cookies)} is_spa={is_spa}")
-                resp = None
-                try:
-                    resp = await page.goto(url, wait_until="domcontentloaded", timeout=28000)
-                except Exception as _goto_exc:
-                    # If HTML already committed & rendered despite a slow blocking script, continue gracefully!
-                    _body_len = 0
-                    try:
-                        _body_len = int(await page.evaluate("() => ((document.body && document.body.innerText) || '').trim().length") or 0)
-                    except Exception:
-                        _body_len = 0
-                    if _body_len >= 60 and (page.url or "").startswith(("http://", "https://")):
-                        _log(f"[GOTO-SOFT-TIMEOUT] domcontentloaded timed out but DOM has {_body_len} chars — continuing capture ({page.url[:80]})")
-                    else:
-                        # Second fast attempt with wait_until="commit" (handles slow ad-heavy origins)
-                        if time.monotonic() < _cap_deadline - 10.0:
-                            _log(f"[GOTO-RETRY-COMMIT] domcontentloaded failed ({str(_goto_exc)[:90]}) — retrying with wait_until=commit")
-                            resp = await page.goto(url, wait_until="commit", timeout=14000)
-                            await page.wait_for_timeout(1800)
-                        else:
-                            raise
+                resp = await page.goto(url, wait_until="domcontentloaded", timeout=25000)
                 if page.url and page.url.startswith(("http://", "https://")):
                     await _validate_url(page.url)
                 _log(f"[GOTO] status={resp.status if resp else 0} landed={page.url}")
@@ -2114,126 +1858,63 @@ async def capture(request: Request, payload: Dict[str, Any]):
                                 pass
                         c1 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
                         _log(f"[CLEAN-1] clicked={c1.get('clicked', [])[:6]} hidden={c1.get('hidden', 0)} onetap={c1.get('onetap', False)}")
-                        if time.monotonic() < _cap_deadline - 12.0:
-                            await page.evaluate(EAGER_IMG_JS, 15500 if is_spa else 32000)
-                            if (c1.get('hidden', 0) or 0) > 0 and time.monotonic() < _cap_deadline - 10.0:
-                                c2 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
-                                _c2_h = c2.get('hidden', 0)
-                            else:
-                                _c2_h = 0
-                            scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
-                            _log(f"[SCROLL+CLEAN-2] scroll_height={scroll_h}px hidden={_c2_h}")
+                        await page.wait_for_timeout(220)
+                        await page.evaluate(EAGER_IMG_JS, 14000 if is_spa else 100000)
+                        c2 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
+                        scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
+                        _log(f"[SCROLL+CLEAN-2] scroll_height={scroll_h}px hidden={c2.get('hidden', 0)}")
 
                 title = (await page.title()) or ""
                 text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
-                # Mobile-safe full-length ceiling (14,500px default, 15,500px hard cap — safely under Android/iOS GPU texture 16,384px limit)
-                max_allowed_h = max(4000, min(15500, int(payload.get("max_height") or 14500)))
-                if not disable_js and full_page and time.monotonic() < _cap_deadline - 11.0:
+                # Dynamic full-length scroll ceiling (Chromium bitmap safe max = 32,000px)
+                _default_cap = 4800 if viewport_mode == "desktop" else 6000
+                max_allowed_h = max(2400, min(12000, int(payload.get("max_height") or _default_cap)))
+                if not disable_js and full_page and not is_fast_ssr:
                     try:
                         prev_h = 0
                         for _scroll_pass in range(4):
-                            if time.monotonic() >= _cap_deadline - 10.0:
-                                break
                             cur_h = int(await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)") or vh)
-                            if cur_h >= 28000 or (cur_h == prev_h and _scroll_pass >= 1):
+                            if cur_h >= max_allowed_h or (cur_h == prev_h and _scroll_pass >= 1):
                                 break
                             prev_h = cur_h
-                            await page.evaluate("(y) => window.scrollTo(0, y)", min(cur_h, 28000))
-                            await page.wait_for_timeout(150)
+                            await page.evaluate("(y) => window.scrollTo(0, y)", min(cur_h, max_allowed_h))
+                            await page.wait_for_timeout(120)
                         await page.evaluate("() => window.scrollTo(0, 0)")
-                        await page.wait_for_timeout(120)
+                        await page.wait_for_timeout(100)
                     except Exception:
                         pass
                 doc_h_raw = int(await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 900, document.documentElement ? document.documentElement.scrollHeight : 900)") or vh)
                 eff_quality = (
-                    min(quality, 40) if doc_h_raw > 20000
-                    else (min(quality, 46) if doc_h_raw > 12000 else (min(quality, 56) if doc_h_raw > 5000 else min(quality, 70)))
+                    min(quality, 46) if doc_h_raw > 4000
+                    else (min(quality, 56) if doc_h_raw > 2400 else min(quality, 62))
                 )
-                shot_kwargs: Dict[str, Any] = {
-                    "type": "jpeg",
-                    "quality": eff_quality,
-                    "scale": "css",
-                    "animations": "disabled",
-                    "caret": "hide",
-                    "style": FAST_SCREENSHOT_CSS,
-                }
+                shot_kwargs: Dict[str, Any] = {"type": "jpeg", "quality": eff_quality}
                 captured_h = doc_h_raw
                 truncated = False
                 if full_page:
                     shot_kwargs["full_page"] = True
                     if doc_h_raw > max_allowed_h:
-                        # Capture 100% of ultra-tall pages (up to 32,000px) in slices & proportionally downscale to mobile-safe height!
-                        _target_total_h = min(doc_h_raw, 32000)
-                        _slice_h = min(max_allowed_h, 13000)
-                        _slices_imgs = []
-                        try:
-                            from PIL import Image as _PilImg
-                            import io as _io
-                            _y = 0
-                            _s_idx = 0
-                            while _y < _target_total_h and _s_idx < 3 and time.monotonic() < _cap_deadline - 4.0:
-                                _h = min(_slice_h, _target_total_h - _y)
-                                if _s_idx == 1 and not disable_js:
-                                    try:
-                                        await page.evaluate("""() => {
-                                            for (const el of document.querySelectorAll('*')) {
-                                                const cs = getComputedStyle(el);
-                                                if (cs.position === 'fixed' || cs.position === 'sticky') {
-                                                    el.dataset._rwOrigVis = el.style.visibility || '';
-                                                    el.style.visibility = 'hidden';
-                                                }
-                                            }
-                                        }""")
-                                    except Exception:
-                                        pass
-                                _sk = dict(shot_kwargs)
-                                _sk["clip"] = {"x": 0, "y": _y, "width": vw, "height": _h}
-                                _sb = await page.screenshot(**_sk)
-                                _slices_imgs.append(_PilImg.open(_io.BytesIO(_sb)).convert("RGB"))
-                                _y += _h
-                                _s_idx += 1
-                            if len(_slices_imgs) >= 2:
-                                _sw = _slices_imgs[0].width
-                                _sh = sum(im.height for im in _slices_imgs)
-                                _canvas = _PilImg.new("RGB", (_sw, _sh), (255, 255, 255))
-                                _cy = 0
-                                for im in _slices_imgs:
-                                    _canvas.paste(im, (0, _cy))
-                                    _cy += im.height
-                                    im.close()
-                                if _sh > max_allowed_h:
-                                    _ratio = max_allowed_h / float(_sh)
-                                    _nw = max(320, int(round(_sw * _ratio)))
-                                    _canvas = _canvas.resize((_nw, max_allowed_h), _PilImg.Resampling.LANCZOS)
-                                _buf = _io.BytesIO()
-                                _canvas.save(_buf, format="JPEG", quality=max(42, eff_quality), optimize=True)
-                                _canvas.close()
-                                img_bytes = _buf.getvalue()
-                                captured_h = _target_total_h
-                                truncated = doc_h_raw > 32000
-                            elif len(_slices_imgs) == 1:
-                                _buf = _io.BytesIO()
-                                _slices_imgs[0].save(_buf, format="JPEG", quality=eff_quality, optimize=True)
-                                _slices_imgs[0].close()
-                                img_bytes = _buf.getvalue()
-                                captured_h = min(doc_h_raw, _slice_h)
-                                truncated = doc_h_raw > _slice_h
-                            else:
-                                shot_kwargs["clip"] = {"x": 0, "y": 0, "width": vw, "height": max_allowed_h}
-                                img_bytes = await page.screenshot(**shot_kwargs)
-                                captured_h = max_allowed_h
-                                truncated = True
-                        except Exception as _st_exc:
-                            _log(f"[SLICE-FALLBACK] {_st_exc}")
-                            shot_kwargs["clip"] = {"x": 0, "y": 0, "width": vw, "height": max_allowed_h}
-                            img_bytes = await page.screenshot(**shot_kwargs)
-                            captured_h = max_allowed_h
-                            truncated = True
-                    else:
-                        img_bytes = await page.screenshot(**shot_kwargs)
+                        shot_kwargs["clip"] = {"x": 0, "y": 0, "width": vw, "height": max_allowed_h}
+                        captured_h = max_allowed_h
+                        truncated = True
                 else:
                     captured_h = vh
-                    img_bytes = await page.screenshot(**shot_kwargs)
+                img_bytes = await page.screenshot(**shot_kwargs)
+                _target_bytes = 220_000 if viewport_mode == "desktop" else 180_000
+                if len(img_bytes) > _target_bytes:
+                    for _q_step in (45, 35, 28):
+                        if _q_step >= eff_quality:
+                            continue
+                        try:
+                            _retry_kw = dict(shot_kwargs, quality=_q_step)
+                            _cand = await page.screenshot(**_retry_kw)
+                            if len(_cand) < len(img_bytes):
+                                img_bytes = _cand
+                                eff_quality = _q_step
+                            if len(img_bytes) <= _target_bytes:
+                                break
+                        except Exception:
+                            break
                 # Anti-Splash-Screen Retry (e.g. 7.5KB Instagram "from Meta" splash screen)
                 if is_spa and len(img_bytes) < 13000:
                     _log(f"[SPLASH-RETRY] Tiny shot ({len(img_bytes)}B) on SPA — waiting 3.5s for hydration...")
@@ -2256,10 +1937,8 @@ async def capture(request: Request, payload: Dict[str, Any]):
                 await context.close()
                 context = None
                 gc.collect()
-                _post_ram = _get_container_ram_mb()
-                if doc_h_raw > 14000 or _post_ram >= _RAM_RECYCLE_MB:
-                    _reason = f"tall page ({doc_h_raw}px)" if _post_ram < _RAM_RECYCLE_MB else f"RAM {_post_ram}MB >= {_RAM_RECYCLE_MB}MB"
-                    _log(f"[RAM-GUARD] {_reason} (RAM {_post_ram}MB/512MB) — recycling Chromium proactively to prevent 512MB OOM")
+                if doc_h_raw > 4000 or _get_container_ram_mb() >= _RAM_RECYCLE_MB:
+                    _log(f"[RAM-GUARD] RAM {_get_container_ram_mb()}MB >= {_RAM_RECYCLE_MB}MB — recycling Chromium proactively to prevent 512MB OOM")
                     await _close_warm_browser()
                     gc.collect()
                 return (img_bytes, title, text, http_status, final_url, doc_h_raw, captured_h, truncated, pw_cookies, cookies_expired_skipped, trace)
@@ -2278,10 +1957,6 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     except Exception:
                         pass
                 await _close_warm_browser()
-                try:
-                    asyncio.create_task(_push_worker_logs_to_trackly())
-                except Exception:
-                    pass
                 raise HTTPException(status_code=504, detail=f"Capture exceeded {_CAPTURE_WATCHDOG_SEC:.0f}s watchdog")
             except HTTPException:
                 raise
@@ -2294,10 +1969,6 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     except Exception:
                         pass
                 await _close_warm_browser()
-                try:
-                    asyncio.create_task(_push_worker_logs_to_trackly())
-                except Exception:
-                    pass
                 raise HTTPException(status_code=502, detail=f"Capture failed: {exc}")
     finally:
         _PENDING_QUEUE = max(0, _PENDING_QUEUE - 1)
@@ -2309,48 +1980,41 @@ async def capture(request: Request, payload: Dict[str, Any]):
     unchanged_shot = False
     upload_err = ""
     upload_status = "ok"
-    presigned_put_url = str(payload.get("hf_presigned_put_url") or "").strip()
-    presigned_get_url = str(payload.get("hf_presigned_get_url") or "").strip()
-    screenshot_url = ""
     if prev_hash and prev_shot_url and prev_hash == shot_hash:
         screenshot_url = prev_shot_url
         unchanged_shot = True
         upload_status = "dedup_reused"
         _log(f"[HASH-DEDUP] Unchanged shot ({shot_hash[:12]}) — skipped HF S3 upload (0KB tx)")
-    elif hf_ep and hf_kid and hf_sec:
+    else:
         screenshot_url, upload_err = await _upload_to_hf_s3(img_bytes, hf_ep, hf_kid, hf_sec, hf_bkt)
         if screenshot_url:
             upload_status = "hf_uploaded"
             _log(f"[HF-UPLOAD] tx={len(img_bytes)/1024:.1f}KB bucket={hf_bkt} url={screenshot_url[:80]}")
-        elif presigned_put_url and presigned_get_url:
-            screenshot_url, upload_err = await _upload_via_presigned_put(img_bytes, presigned_put_url, presigned_get_url)
-            upload_status = "hf_presigned_uploaded" if screenshot_url else (upload_err or "hf_upload_failed")
         else:
             upload_status = upload_err or "hf_upload_failed"
             _log(f"[HF-UPLOAD-FAIL] reason={upload_status} bytes={len(img_bytes)} bucket={hf_bkt}")
-    elif presigned_put_url and presigned_get_url:
-        screenshot_url, upload_err = await _upload_via_presigned_put(img_bytes, presigned_put_url, presigned_get_url)
-        if screenshot_url:
-            upload_status = "hf_presigned_uploaded"
-            _log(f"[HF-UPLOAD] presigned PUT tx={len(img_bytes)/1024:.1f}KB bucket={hf_bkt} url={screenshot_url[:80]}")
-        else:
-            upload_status = upload_err or "hf_presigned_failed"
-            _log(f"[HF-UPLOAD-FAIL] presigned reason={upload_status} bytes={len(img_bytes)} bucket={hf_bkt}")
-    else:
-        upload_status = "hf_not_configured"
-        upload_err = "hf_not_configured"
-        _log(f"[HF-UPLOAD-SKIP] Worker has no HF env vars and no presigned PUT URL — using compressed base64 handoff to Trackly Core")
     dur_ms = int((time.time() - t0) * 1000)
     _log(f"[UPLOAD] status={upload_status} hf_s3_url={screenshot_url or 'none'} unchanged={unchanged_shot} total_ms={dur_ms}")
     _STATS["captures_ok"] += 1
     _STATS["total_active_ms"] += dur_ms
+    def _downscale_sync(raw_b: bytes) -> bytes:
+        from PIL import Image as _PILImage
+        import io as _io
+        _im = _PILImage.open(_io.BytesIO(raw_b)).convert("RGB")
+        if _im.width > 480:
+            _im.thumbnail((480, 6000))
+        _buf = _io.BytesIO()
+        _im.save(_buf, format="JPEG", quality=40, optimize=True)
+        return _buf.getvalue()
+
+    _allow_b64_fb = str(os.getenv("ALLOW_B64_FALLBACK") or "true").strip().lower() in ("1", "true", "yes", "on")
     fallback_b64 = ""
-    if (return_base64 or not screenshot_url) and img_bytes:
+    if (not screenshot_url) and img_bytes and (_allow_b64_fb or bool(payload.get("debug_b64"))):
         try:
-            _fb_bytes = await asyncio.to_thread(_downscale_jpeg_sync, img_bytes, 380_000)
-            if _fb_bytes:
+            _fb_bytes = await asyncio.to_thread(_downscale_sync, img_bytes)
+            if _fb_bytes and len(_fb_bytes) <= 180_000:
                 fallback_b64 = base64.b64encode(_fb_bytes).decode("ascii")
-                _log(f"[HF-FALLBACK-B64] Returning compressed {len(_fb_bytes)/1024:.1f}KB JPEG (orig {len(img_bytes)/1024:.1f}KB) to Trackly Core")
+                _log(f"[HF-FALLBACK-B64] Direct HF S3 upload unavailable ({upload_status}); returning compressed {len(_fb_bytes)/1024:.1f}KB JPEG fallback to Trackly Core")
         except Exception as _fb_e:
             _log(f"[HF-FALLBACK-ERR] {type(_fb_e).__name__}: {_fb_e}")
     out: Dict[str, Any] = {
@@ -2378,10 +2042,29 @@ async def capture(request: Request, payload: Dict[str, Any]):
         "cookies_expired_skipped": cookies_expired_skipped,
         "trace": trace,
     }
-    try:
-        asyncio.create_task(_push_worker_logs_to_trackly())
-    except Exception:
-        pass
+    if return_base64 or not screenshot_url:
+        # Render Free-Tier Bandwidth Guard: if CDN upload failed, cap base64 fallback <= 280KB
+        fb_bytes = img_bytes
+        if len(fb_bytes) > 280_000:
+            def _downscale_sync(raw_b: bytes) -> bytes:
+                from PIL import Image as _PILImage
+                import io as _io
+                _im = _PILImage.open(_io.BytesIO(raw_b)).convert("RGB")
+                if _im.width > 480:
+                    _im.thumbnail((480, 12000))
+                _buf = _io.BytesIO()
+                _im.save(_buf, format="JPEG", quality=42, optimize=True)
+                return _buf.getvalue()
+            try:
+                fb_bytes = await asyncio.to_thread(_downscale_sync, fb_bytes)
+                _log(f"[BW-GUARD] Downscaled fallback base64 {len(img_bytes)/1024:.1f}KB -> {len(fb_bytes)/1024:.1f}KB to save Render egress")
+            except Exception:
+                pass
+        if len(fb_bytes) <= 320_000:
+            out["image_base64"] = base64.b64encode(fb_bytes).decode("ascii")
+        else:
+            out["upload_error"] = out["upload_error"] or "fallback_base64_oversized"
+            _log(f"[BW-GUARD] Skipped oversized {len(fb_bytes)/1024:.1f}KB base64 fallback to protect Render bandwidth")
     return out
 
 
@@ -2505,12 +2188,12 @@ async def _push_worker_logs_to_trackly() -> bool:
     return False
 
 async def _worker_logs_forwarder_loop():
-    backoff = 6.0
+    backoff = 15.0
     while True:
         try:
             await asyncio.sleep(backoff)
             ok = await _push_worker_logs_to_trackly()
-            backoff = 6.0 if ok else min(90.0, backoff * 1.8)
+            backoff = 15.0 if ok else min(120.0, backoff * 1.8)
         except asyncio.CancelledError:
             try:
                 if _WORKER_LOG_QUEUE and globals().get("WORKER_LOGS_ENABLED", True):

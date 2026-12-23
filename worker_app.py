@@ -216,27 +216,32 @@ def _get_allowed_origins() -> set:
         return {u.strip().rstrip("/").lower() for u in env_val.split(",") if u.strip()}
     return ALLOWED_TRACKLY_ORIGINS
 
+def _extract_host_only(val: str) -> str:
+    raw = str(val or "").strip().rstrip("/").lower()
+    if not raw:
+        return ""
+    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    return (parsed.hostname or "").strip().lower()
+
 def _verify_trackly_caller(request: Request):
-    """<1ms O(1) mutual verification: fail-closed shared WORKER_API_TOKEN/RENDER_WORKER_API + strict TRACKLY_URL origin allowlist."""
-    expected = _get_active_worker_token()
-    if not expected:
-        logger.error("[AUTH-FAIL] WORKER_API_TOKEN / RENDER_WORKER_API not configured; rejecting (fail-closed)")
-        raise HTTPException(status_code=503, detail="Worker API token not configured")
-    raw = (request.headers.get("authorization") or request.headers.get("x-worker-token") or "").strip()
-    token = raw[7:].strip() if raw.lower().startswith("bearer ") else raw
-    if not token or not hmac.compare_digest(token, expected):
-        logger.warning("[AUTH-FAIL] Rejected unauthorized request (bad worker token)")
-        raise HTTPException(status_code=401, detail="Unauthorized worker token")
-    allowed = _get_allowed_origins()
-    if not allowed:
-        logger.error("[AUTH-FAIL] TRACKLY_URL allowlist not configured; rejecting (fail-closed mutual auth)")
+    """Domain-only TRACKLY_URL verification — no API token required.
+    Accepts requests only when X-Trackly-Origin / Origin / Referer matches
+    a domain configured in TRACKLY_URL (comma-separated URLs or bare hostnames)."""
+    allowed_raw = _get_allowed_origins()
+    if not allowed_raw:
+        logger.error("[AUTH-FAIL] TRACKLY_URL allowlist not configured; rejecting (fail-closed)")
         raise HTTPException(status_code=503, detail="TRACKLY_URL not configured on worker")
-    _raw_co = (request.headers.get("x-trackly-origin") or request.headers.get("origin") or "").strip().rstrip("/").lower()
-    _pco = urlparse(_raw_co)
-    caller_orig = f"{_pco.scheme}://{_pco.netloc}" if (_pco.scheme and _pco.netloc) else _raw_co
-    if not caller_orig or caller_orig not in allowed:
-        logger.warning("[AUTH-FAIL] Rejected origin=%r not in TRACKLY_URL allowlist", caller_orig)
-        raise HTTPException(status_code=403, detail="Origin not in TRACKLY_URL allowlist")
+    allowed_hosts = {_extract_host_only(u) for u in allowed_raw if _extract_host_only(u)}
+    _raw_co = (
+        request.headers.get("x-trackly-origin")
+        or request.headers.get("origin")
+        or request.headers.get("referer")
+        or ""
+    ).strip()
+    caller_host = _extract_host_only(_raw_co)
+    if not caller_host or caller_host not in allowed_hosts:
+        logger.warning("[AUTH-FAIL] Rejected caller host=%r not in TRACKLY_URL=%s", caller_host, sorted(allowed_hosts))
+        raise HTTPException(status_code=403, detail="Origin domain not in TRACKLY_URL allowlist")
 
 _BROWSER_LOCK = asyncio.Semaphore(1)
 _PENDING_QUEUE = 0

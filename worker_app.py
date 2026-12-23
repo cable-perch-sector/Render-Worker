@@ -347,33 +347,65 @@ LOW_MEM_CHROMIUM_ARGS = [
     "--disable-canvas-aa",
 ]
 
-STEALTH_INIT_JS = r"""
-(() => {
-  try {
-    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-    Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
-    Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
-    Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
-    if (!window.chrome) window.chrome = { runtime: {}, loadTimes: () => ({}), csi: () => ({}) };
-    if (window.navigator && window.navigator.permissions && window.navigator.permissions.query) {
+def _build_stealth_init_js(is_mobile: bool) -> str:
+    vendor = "Google Inc. (Qualcomm)" if is_mobile else "Google Inc. (Intel)"
+    renderer = (
+        "ANGLE (Qualcomm, Adreno (TM) 740, OpenGL ES 3.2)"
+        if is_mobile
+        else "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"
+    )
+    platform = "Linux armv8l" if is_mobile else "Win32"
+    return f"""
+(() => {{
+  try {{
+    Object.defineProperty(navigator, 'webdriver', {{ get: () => undefined }});
+    Object.defineProperty(navigator, 'languages', {{ get: () => ['en-US', 'en'] }});
+    Object.defineProperty(navigator, 'platform', {{ get: () => '{platform}' }});
+    Object.defineProperty(navigator, 'hardwareConcurrency', {{ get: () => 8 }});
+    Object.defineProperty(navigator, 'deviceMemory', {{ get: () => 8 }});
+    if (!window.chrome) window.chrome = {{ runtime: {{}}, loadTimes: () => ({{}}), csi: () => ({{}}) }};
+    if (window.navigator && window.navigator.permissions && window.navigator.permissions.query) {{
       const origQuery = window.navigator.permissions.query.bind(window.navigator.permissions);
       window.navigator.permissions.query = (p) => (
         p && p.name === 'notifications'
-          ? Promise.resolve({ state: Notification.permission })
+          ? Promise.resolve({{ state: (typeof Notification !== 'undefined' ? Notification.permission : 'default') }})
           : origQuery(p)
       );
-    }
-    try {
-      const getParam = WebGLRenderingContext.prototype.getParameter;
-      WebGLRenderingContext.prototype.getParameter = function(param) {
-        if (param === 37445) return 'Google Inc. (Qualcomm)';
-        if (param === 37446) return 'ANGLE (Qualcomm, Adreno (TM) 740, OpenGL ES 3.2)';
+    }}
+    const patchWebGL = (ctor) => {{
+      if (!ctor || !ctor.prototype || !ctor.prototype.getParameter) return;
+      const getParam = ctor.prototype.getParameter;
+      ctor.prototype.getParameter = function(param) {{
+        if (param === 37445) return '{vendor}';
+        if (param === 37446) return '{renderer}';
         return getParam.apply(this, arguments);
-      };
-    } catch (e) {}
+      }};
+    }};
+    try {{ patchWebGL(window.WebGLRenderingContext); }} catch (e) {{}}
+    try {{ patchWebGL(window.WebGL2RenderingContext); }} catch (e) {{}}
+  }} catch (e) {{}}
+}})();
+"""
+
+REDDIT_PRE_INIT_JS = r"""
+(() => {
+  try {
+    if (!/(^|\.)reddit\.com$/i.test(location.hostname || '')) return;
+    const hideSel = 'xpromo-app-selector, xpromo-bottom-sheet, xpromo-nsfw-blocking-modal-desktop, xpromo-nsfw-bypassable-modal-desktop, shreddit-app-upsell, shreddit-async-loader[bundlename*="xpromo"], shreddit-async-loader[bundlename*="nsfw"], [slot="xpromo"], .XPromoPopup, [data-testid="xpromo-bottom-sheet"], #xpromo-bottom-sheet, [data-testid="nsfw-interstitial"]';
+    const inject = () => {
+      if (document.getElementById('__trackly_rd_clean')) return;
+      const st = document.createElement('style');
+      st.id = '__trackly_rd_clean';
+      st.textContent = hideSel + ' { display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; } body, html { overflow: auto !important; position: static !important; filter: none !important; }';
+      (document.head || document.documentElement).appendChild(st);
+    };
+    if (document.documentElement) inject();
+    document.addEventListener('DOMContentLoaded', inject, { once: true });
   } catch (e) {}
 })();
 """
+
+STEALTH_INIT_JS = _build_stealth_init_js(True)
 
 CLEAN_OVERLAYS_AND_QR_JS = r"""
 () => {
@@ -435,8 +467,25 @@ CLEAN_OVERLAYS_AND_QR_JS = r"""
       }
     });
 
+    // 2B. Direct hide of known GDPR CMP & paywall containers
+    const cmpSelectors = [
+      '#didomi-host', '#onetrust-consent-sdk', '.qc-cmp2-container',
+      '#usercentrics-root', '.cky-consent-container', '.fc-consent-root',
+      '.osano-cm-window', '.tp-modal', '.tp-backdrop', '#sp_message_container'
+    ];
+    cmpSelectors.forEach(sel => {
+      document.querySelectorAll(sel).forEach(el => {
+        try {
+          el.style.setProperty('display', 'none', 'important');
+          el.style.setProperty('visibility', 'hidden', 'important');
+          el.style.setProperty('pointer-events', 'none', 'important');
+          report.hidden++;
+        } catch (e) {}
+      });
+    });
+
     // 3. Hide leftover Social App-Nag, Save-Login-Info, Notifications, Cookie, QR & Adblock modals/overlays
-    const overlayRe = /(save\s*your\s*login\s*info|turn\s*on\s*notifications|allow\s*location|save\s*location|know\s*your\s*location|use\s*your\s*location|share\s*your\s*location|location\s*permission|open\s*(in\s*)?(the\s*)?(instagram|facebook|reddit|youtube|tiktok|x|twitter)?\s*app|get\s*the\s*app|use\s*the\s*app|see\s*reddit\s*in|qr[-_ ]?code|scan\s*qr|join\s*telegram|t\.me\/|cookie[-_ ]?(banner|consent|notice)|onetrust|fc-consent|adblock|disable\s*adblock|popup[-_ ]?overlay|modal[-_ ]?backdrop)/i;
+    const overlayRe = /(save\s*your\s*login\s*info|turn\s*on\s*notifications|allow\s*location|save\s*location|know\s*your\s*location|use\s*your\s*location|share\s*your\s*location|location\s*permission|open\s*(in\s*)?(the\s*)?(instagram|facebook|reddit|youtube|tiktok|x|twitter)?\s*app|get\s*the\s*app|use\s*the\s*app|see\s*(this\s*post|reddit)\s*in|qr[-_ ]?code|scan\s*qr|join\s*telegram|t\.me\/|cookie[-_ ]?(banner|consent|notice)|onetrust|fc-consent|didomi|usercentrics|adblock|disable\s*adblock|popup[-_ ]?overlay|modal[-_ ]?backdrop)/i;
     const vw = window.innerWidth || 390;
     const vh = window.innerHeight || 844;
     document.querySelectorAll('div, section, aside, dialog, [role="dialog"], [aria-modal="true"]').forEach(el => {
@@ -445,7 +494,8 @@ CLEAN_OVERLAYS_AND_QR_JS = r"""
       const pos = st.position;
       const z = parseInt(st.zIndex || '0', 10) || 0;
       const idCls = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
-      const txt = (el.innerText || '').slice(0, 320);
+      const fullTxt = el.innerText || '';
+      const txt = fullTxt.slice(0, 320);
       const isModalRole = el.getAttribute('role') === 'dialog' || el.getAttribute('aria-modal') === 'true';
 
       if (isModalRole && overlayRe.test(txt)) {
@@ -454,12 +504,16 @@ CLEAN_OVERLAYS_AND_QR_JS = r"""
         return;
       }
       if ((pos === 'fixed' || pos === 'sticky' || pos === 'absolute') && (z >= 40 || isModalRole)) {
+        // Protect large primary page wrappers from accidental hiding on absolute containers
+        const rect = el.getBoundingClientRect();
+        if (pos === 'absolute' && !isModalRole && (fullTxt.length > 1500 || rect.height > vh * 1.5)) {
+          return;
+        }
         if (overlayRe.test(idCls) || overlayRe.test(txt)) {
           el.style.setProperty('display', 'none', 'important'); report.hidden++;
           el.style.setProperty('pointer-events', 'none', 'important');
           return;
         }
-        const rect = el.getBoundingClientRect();
         if (pos === 'fixed' && z >= 999 && rect.width >= vw * 0.85 && rect.height >= vh * 0.65) {
           if (el.querySelector('img[src*="qr" i], canvas, a[href*="t.me"], [class*="qr" i], [class*="popup" i], [class*="modal" i]') || overlayRe.test(txt)) {
             el.style.setProperty('display', 'none', 'important'); report.hidden++;
@@ -468,14 +522,25 @@ CLEAN_OVERLAYS_AND_QR_JS = r"""
       }
     });
 
-    // 4. Unlock body & html scrolling so full-page start-to-end capture works on all sites
+    // 4. Unlock body & html scrolling & clear residual paywall/NSFW blur filters
     document.documentElement.style.setProperty('overflow', 'auto', 'important');
     document.documentElement.style.setProperty('height', 'auto', 'important');
+    document.documentElement.style.setProperty('filter', 'none', 'important');
     if (document.body) {
       document.body.style.setProperty('overflow', 'auto', 'important');
       document.body.style.setProperty('height', 'auto', 'important');
+      document.body.style.setProperty('filter', 'none', 'important');
       document.body.classList.remove('modal-open', 'no-scroll', 'overflow-hidden');
     }
+    document.querySelectorAll('main, article, [class*="blur" i]').forEach(el => {
+      try {
+        const st = window.getComputedStyle(el);
+        if ((st.filter && st.filter.includes('blur')) || (st.backdropFilter && st.backdropFilter.includes('blur'))) {
+          el.style.setProperty('filter', 'none', 'important');
+          el.style.setProperty('backdrop-filter', 'none', 'important');
+        }
+      } catch (e) {}
+    });
     const btxt = ((document.body && document.body.innerText) || '').toLowerCase();
     if (btxt.includes('save your login info') || location.pathname.includes('/accounts/onetap')) report.onetap = true;
   } catch (e) {}
@@ -648,14 +713,16 @@ def _build_playwright_cookies(url: str, cookie_objects: Any, cookie_str: str) ->
             if exp_sec <= now_ts:
                 expired_skipped += 1
                 return
-        dom = (domain or "").strip().lower() or root_dom
-        if not dom.startswith(".") and "." in dom and not n.startswith("__Host-"):
-            dom = "." + dom
+        raw_dom = (domain or "").strip().lower()
+        dom = raw_dom or root_dom
         if n.startswith("__Host-"):
             dom = host
             path = "/"
             secure = True
-        sec = True if (secure is True or is_https or n.startswith("__Secure-")) else False
+        if secure is None:
+            sec = bool(is_https or n.startswith("__Secure-") or n.startswith("__Host-"))
+        else:
+            sec = bool(secure) or n.startswith("__Secure-") or n.startswith("__Host-")
         ss = _normalize_same_site(same_site)
         if ss == "None":
             sec = True
@@ -676,6 +743,10 @@ def _build_playwright_cookies(url: str, cookie_objects: Any, cookie_str: str) ->
             entry["expires"] = expires / 1000.0 if expires > 10_000_000_000 else expires
         out.append(entry)
 
+    def _is_dom(h: str, base: str) -> bool:
+        h = (h or "").strip().lower().lstrip(".")
+        return h == base or h.endswith("." + base)
+
     def _cookie_matches_host(ck_dom: str, target_host: str) -> bool:
         c = (ck_dom or "").strip().lower().lstrip(".")
         t = (target_host or "").strip().lower().lstrip(".")
@@ -683,16 +754,15 @@ def _build_playwright_cookies(url: str, cookie_objects: Any, cookie_str: str) ->
             return True
         if t == c or t.endswith("." + c):
             return True
-        # Explicit safe platform mirrors (same owner service)
-        if (c.endswith("twitter.com") and (t == "x.com" or t.endswith(".x.com"))):
+        if _is_dom(c, "twitter.com") and _is_dom(t, "x.com"):
             return True
-        if (c.endswith("x.com") and (t == "twitter.com" or t.endswith(".twitter.com"))):
+        if _is_dom(c, "x.com") and _is_dom(t, "twitter.com"):
             return True
-        if (c.endswith("reddit.com") and t.endswith("reddit.com")):
+        if _is_dom(c, "reddit.com") and _is_dom(t, "reddit.com"):
             return True
-        if (c.endswith("instagram.com") and t.endswith("instagram.com")):
+        if _is_dom(c, "instagram.com") and _is_dom(t, "instagram.com"):
             return True
-        if ("google." in c and "google." in t):
+        if (_is_dom(c, "google.com") or _is_dom(c, "google.co.in")) and (_is_dom(t, "google.com") or _is_dom(t, "google.co.in")):
             return True
         return False
 
@@ -737,9 +807,12 @@ def _build_playwright_cookies(url: str, cookie_objects: Any, cookie_str: str) ->
                 elif host.endswith("twitter.com"):
                     _add_one(k.strip(), v.strip(), ".x.com", "/", True, False, "Lax")
 
-    if host.endswith("instagram.com"):
+    if _is_dom(host, "instagram.com"):
         _add_one("ig_nrcb", "1", ".instagram.com", "/", True, False, "Lax")
-    elif host == "google.com" or host.endswith(".google.com") or host.endswith("youtube.com"):
+    elif _is_dom(host, "reddit.com"):
+        if not any(c["name"].lower() == "over18" for c in out):
+            _add_one("over18", "1", ".reddit.com", "/", True, False, "Lax")
+    elif _is_dom(host, "google.com") or _is_dom(host, "youtube.com"):
         if not any(c["name"].upper() == "CONSENT" for c in out):
             _add_one("CONSENT", "YES+cb.20240101-01-p0.en+FX+000", root_dom, "/", True, False, "Lax")
     return out[:150], expired_skipped
@@ -1247,6 +1320,46 @@ def _hf_signing_key(secret_key: str, date_stamp: str) -> bytes:
     return _hf_hmac(k_service, "aws4_request")
 
 
+async def _upload_via_presigned_put(
+    img_bytes: bytes,
+    presigned_put_url: str,
+    presigned_get_url: str = "",
+) -> Tuple[str, str]:
+    """
+    Uploads snapshot directly to Hugging Face S3 using a short-lived SigV4 presigned PUT URL
+    generated by Trackly Core — requires ZERO HF credentials or new env vars on Render Worker!
+    """
+    if not img_bytes:
+        return "", "empty_image"
+    if not presigned_put_url:
+        return "", "no_presigned_put_url"
+    if len(img_bytes) > HF_MAX_FILE_BYTES:
+        logger.warning("[HF-PRESIGN-ERR] Snapshot %d bytes exceeds 50 MiB cap", len(img_bytes))
+        return "", "hf_size_limit"
+    client = _get_http_client()
+    last_err = "presigned_put_failed"
+    for attempt in range(2):
+        try:
+            r = await client.put(
+                presigned_put_url,
+                content=img_bytes,
+                headers={"Content-Type": "image/jpeg"},
+                timeout=25.0,
+            )
+            if r.status_code in (200, 201, 204):
+                final_url = (presigned_get_url or presigned_put_url.split("?", 1)[0]).strip()
+                return final_url, ""
+            last_err = f"presigned_put_http_{r.status_code}"
+            logger.warning("[HF-PRESIGN-ERR] attempt=%d http=%d body=%r", attempt + 1, r.status_code, (r.text or "")[:160])
+            if r.status_code in (400, 403):
+                break
+        except Exception as exc:
+            last_err = f"presigned_put_{type(exc).__name__}"
+            logger.warning("[HF-PRESIGN-ERR] attempt=%d exc=%s: %s", attempt + 1, type(exc).__name__, str(exc)[:140])
+        await asyncio.sleep(0.5 * (attempt + 1))
+    return "", last_err
+
+
 async def _upload_to_hf_s3(
     img_bytes: bytes,
     hf_endpoint: str,
@@ -1347,13 +1460,27 @@ async def _upload_to_hf_s3(
 
 
 def _is_waf_blocked_text(text: str, title: str = "") -> bool:
-    blob = f"{title or ''} {(text or '')[:1200]}".lower()
+    blob = f"{title or ''} {(text or '')[:1600]}".lower()
     if "errors.edgesuite.net" in blob:
         return True
     if "access denied" in blob and ("don't have permission to access" in blob or "reference #18." in blob or "akamai" in blob):
         return True
-    if "attention required! | cloudflare" in blob or "just a moment..." in blob:
-        return True
+    for marker in (
+        "attention required! | cloudflare",
+        "just a moment...",
+        "checking your browser",
+        "verify you are human",
+        "cf-turnstile",
+        "enable javascript and cookies",
+        "ddos-guard",
+        "pardon our interruption",
+        "whoa there, pardner",
+        "blocked by network security",
+        "429 too many requests",
+        "security verification",
+    ):
+        if marker in blob:
+            return True
     return False
 
 @app.get("/health")
@@ -1655,7 +1782,9 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     locale="en-US",
                     timezone_id="Asia/Kolkata",
                 )
-                await context.add_init_script(STEALTH_INIT_JS)
+                await context.add_init_script(_build_stealth_init_js(mobile))
+                if "reddit.com" in url.lower():
+                    await context.add_init_script(REDDIT_PRE_INIT_JS)
 
                 pw_cookies, cookies_expired_skipped = _build_playwright_cookies(url, cookie_objects, cookie_str)
                 if cookies_expired_skipped:
@@ -1698,9 +1827,9 @@ async def capture(request: Request, payload: Dict[str, Any]):
                             for info in infos:
                                 ip_str = info[4][0]
                                 if _is_private_ip(ip_str):
-                                    _DNS_SAFE_CACHE[h] = (now_m + 60.0, False)
+                                    _DNS_SAFE_CACHE[h] = (now_m + 300.0, False)
                                     return True
-                            _DNS_SAFE_CACHE[h] = (now_m + 60.0, True)
+                            _DNS_SAFE_CACHE[h] = (now_m + 300.0, True)
                             return False
                         except Exception:
                             return False
@@ -1709,19 +1838,22 @@ async def capture(request: Request, payload: Dict[str, Any]):
 
                 async def _route_handler(route):
                     req_url = route.request.url
+                    rtype = route.request.resource_type
+                    # Block heavy ads/trackers/media BEFORE DNS SSRF check to prevent 0.1 CPU DNS storms & 55s 504s
+                    if rtype != "document" and block_ads:
+                        low_u = req_url.lower()
+                        if rtype in ("media", "websocket", "eventsource") or any(bad in low_u for bad in (
+                            "doubleclick", "googlesyndication", "adservice", "popads", "propellerads",
+                            "popcash", "exoclick", "clickadu", "adnxs.com", "taboola.com", "outbrain.com",
+                            "mgid.com", "criteo.com", "pubmatic.com", "google-analytics.com", "googletagmanager.com",
+                            "facebook.net/en_us/fbevents", "connect.facebook.net", "hotjar.com", "clarity.ms",
+                            "ads-twitter.com", "chart.googleapis.com/chart?cht=qr", "api.qrserver.com/v1/create-qr-code",
+                            "quickchart.io/qr", "collector.github.com", "alive.github.com", "api.github.com/_private",
+                            "sentry.io", "datadoghq", "newrelic.com", "segment.io", "mixpanel.com", "amplitude.com",
+                        )):
+                            return await route.abort()
                     if await _is_ssrf_subrequest(req_url):
                         return await route.abort()
-                    if route.request.resource_type == "document":
-                        return await route.continue_()
-                    if block_ads:
-                        low_u = req_url.lower()
-                        if any(bad in low_u for bad in (
-                            "doubleclick", "googlesyndication", "adservice", "popads", "propellerads",
-                            "google-analytics.com", "googletagmanager.com", "facebook.net/en_us/fbevents",
-                            "chart.googleapis.com/chart?cht=qr", "api.qrserver.com/v1/create-qr-code",
-                            "quickchart.io/qr", "collector.github.com", "alive.github.com", "api.github.com/_private", "sentry.io", "datadoghq", "newrelic.com", "segment.io", "mixpanel.com", "amplitude.com"
-                        )) or route.request.resource_type in ("media", "font", "websocket", "eventsource") or (block_ads and any(td in (route.request.url or "").lower() for td in ("googletagmanager.com", "google-analytics.com", "doubleclick.net", "connect.facebook.net", "hotjar.com", "clarity.ms", "ads-twitter.com"))):
-                            return await route.abort()
                     return await route.continue_()
 
                 await page.route("**/*", _route_handler)
@@ -1734,7 +1866,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     _plat_hdr = '"Android"' if viewport_mode == "mobile" else '"Windows"'
                     await page.set_extra_http_headers({
                         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-                        "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8,hi;q=0.7",
+                        "Accept-Language": "en-US,en;q=0.9",
                         "Sec-CH-UA": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
                         "Sec-CH-UA-Mobile": f"?{_is_mob_hdr}",
                         "Sec-CH-UA-Platform": _plat_hdr,
@@ -1759,10 +1891,10 @@ async def capture(request: Request, payload: Dict[str, Any]):
                         _log(f"[WAF-DETECTED] status={_g_status} url={page.url} -> stealth retry")
                         await page.set_extra_http_headers({
                             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-                            "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8,hi;q=0.7",
+                            "Accept-Language": "en-US,en;q=0.9",
                             "Sec-CH-UA": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
-                            "Sec-CH-UA-Mobile": "?0",
-                            "Sec-CH-UA-Platform": '"Windows"',
+                            "Sec-CH-UA-Mobile": "?1" if mobile else "?0",
+                            "Sec-CH-UA-Platform": '"Android"' if mobile else '"Windows"',
                             "Upgrade-Insecure-Requests": "1",
                         })
                         _retry_url = url
@@ -1911,7 +2043,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
                             try:
                                 rd_hidden = await page.evaluate("""() => {
                                     let hidden = 0;
-                                    const hideSel = 'xpromo-app-selector, xpromo-bottom-sheet, xpromo-nsfw-blocking-modal-desktop, shreddit-app-upsell, shreddit-async-loader[bundlename*="xpromo"], [slot="xpromo"], .XPromoPopup, [data-testid="xpromo-bottom-sheet"], #xpromo-bottom-sheet';
+                                    const hideSel = 'xpromo-app-selector, xpromo-bottom-sheet, xpromo-nsfw-blocking-modal-desktop, xpromo-nsfw-bypassable-modal-desktop, faceplate-dialog, rpl-modal-card, shreddit-app-upsell, shreddit-async-loader[bundlename*="xpromo"], shreddit-async-loader[bundlename*="nsfw"], [slot="xpromo"], .XPromoPopup, [data-testid="xpromo-bottom-sheet"], #xpromo-bottom-sheet, [data-testid="nsfw-interstitial"]';
                                     const st = document.createElement('style');
                                     st.textContent = hideSel + ' { display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; } body, html { overflow: auto !important; position: static !important; }';
                                     (document.head || document.documentElement).appendChild(st);
@@ -1946,23 +2078,19 @@ async def capture(request: Request, payload: Dict[str, Any]):
 
                 title = (await page.title()) or ""
                 text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
+                http_status_pre = resp.status if resp else 200
+                # Short-circuit BEFORE screenshot/S3 upload if still WAF/challenge blocked (saves Render bandwidth & prevents corrupted baselines)
+                if _is_waf_blocked_text(text, title) or (http_status_pre in (403, 429, 503) and len((text or "").strip()) < 900):
+                    final_url_blk = page.url
+                    _log(f"[WAF-ABORT-SHOT] Skipping screenshot & S3 upload for blocked page status={http_status_pre} title={title[:50]!r}")
+                    await context.close()
+                    context = None
+                    gc.collect()
+                    return (b"", title, text, http_status_pre, final_url_blk, vh, vh, False, pw_cookies, cookies_expired_skipped, trace)
+
                 # Dynamic full-length scroll ceiling (Chromium bitmap safe max = 32,000px)
                 _default_cap = 4800 if viewport_mode == "desktop" else 6000
                 max_allowed_h = max(2400, min(12000, int(payload.get("max_height") or _default_cap)))
-                if not disable_js and full_page and not is_fast_ssr:
-                    try:
-                        prev_h = 0
-                        for _scroll_pass in range(4):
-                            cur_h = int(await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)") or vh)
-                            if cur_h >= max_allowed_h or (cur_h == prev_h and _scroll_pass >= 1):
-                                break
-                            prev_h = cur_h
-                            await page.evaluate("(y) => window.scrollTo(0, y)", min(cur_h, max_allowed_h))
-                            await page.wait_for_timeout(120)
-                        await page.evaluate("() => window.scrollTo(0, 0)")
-                        await page.wait_for_timeout(100)
-                    except Exception:
-                        pass
                 doc_h_raw = int(await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 900, document.documentElement ? document.documentElement.scrollHeight : 900)") or vh)
                 eff_quality = (
                     min(quality, 46) if doc_h_raw > 4000
@@ -1982,19 +2110,27 @@ async def capture(request: Request, payload: Dict[str, Any]):
                 img_bytes = await page.screenshot(**shot_kwargs)
                 _target_bytes = 220_000 if viewport_mode == "desktop" else 180_000
                 if len(img_bytes) > _target_bytes:
-                    for _q_step in (45, 35, 28):
-                        if _q_step >= eff_quality:
-                            continue
-                        try:
-                            _retry_kw = dict(shot_kwargs, quality=_q_step)
-                            _cand = await page.screenshot(**_retry_kw)
-                            if len(_cand) < len(img_bytes):
-                                img_bytes = _cand
-                                eff_quality = _q_step
-                            if len(img_bytes) <= _target_bytes:
+                    # Fast in-memory Pillow re-encoding instead of up to 4 slow page.screenshot() calls on 0.1 CPU
+                    def _reencode_jpeg_sync(raw_b: bytes, cur_q: int, target_b: int):
+                        from PIL import Image as _PILImage
+                        import io as _io
+                        _im = _PILImage.open(_io.BytesIO(raw_b)).convert("RGB")
+                        best_b, best_q = raw_b, cur_q
+                        for _q_step in (42, 34, 26):
+                            if _q_step >= cur_q:
+                                continue
+                            _buf = _io.BytesIO()
+                            _im.save(_buf, format="JPEG", quality=_q_step, optimize=True)
+                            _cand = _buf.getvalue()
+                            if len(_cand) < len(best_b):
+                                best_b, best_q = _cand, _q_step
+                            if len(best_b) <= target_b:
                                 break
-                        except Exception:
-                            break
+                        return best_b, best_q
+                    try:
+                        img_bytes, eff_quality = await asyncio.to_thread(_reencode_jpeg_sync, img_bytes, eff_quality, _target_bytes)
+                    except Exception:
+                        pass
                 # Anti-Splash-Screen Retry (e.g. 7.5KB Instagram "from Meta" splash screen)
                 if is_spa and len(img_bytes) < 13000:
                     _log(f"[SPLASH-RETRY] Tiny shot ({len(img_bytes)}B) on SPA — waiting 3.5s for hydration...")
@@ -2060,11 +2196,21 @@ async def capture(request: Request, payload: Dict[str, Any]):
     unchanged_shot = False
     upload_err = ""
     upload_status = "ok"
+    presigned_put_url = str(payload.get("presigned_put_url") or "").strip()
+    presigned_get_url = str(payload.get("presigned_get_url") or "").strip()
     if prev_hash and prev_shot_url and prev_hash == shot_hash:
         screenshot_url = prev_shot_url
         unchanged_shot = True
         upload_status = "dedup_reused"
         _log(f"[HASH-DEDUP] Unchanged shot ({shot_hash[:12]}) — skipped HF S3 upload (0KB tx)")
+    elif presigned_put_url:
+        screenshot_url, upload_err = await _upload_via_presigned_put(img_bytes, presigned_put_url, presigned_get_url)
+        if screenshot_url:
+            upload_status = "hf_presigned_uploaded"
+            _log(f"[HF-PRESIGN-UPLOAD] tx={len(img_bytes)/1024:.1f}KB url={screenshot_url[:80]}")
+        else:
+            upload_status = upload_err or "hf_presigned_failed"
+            _log(f"[HF-PRESIGN-FAIL] reason={upload_status} bytes={len(img_bytes)}")
     else:
         screenshot_url, upload_err = await _upload_to_hf_s3(img_bytes, hf_ep, hf_kid, hf_sec, hf_bkt)
         if screenshot_url:
@@ -2097,8 +2243,12 @@ async def capture(request: Request, payload: Dict[str, Any]):
                 _log(f"[HF-FALLBACK-B64] Direct HF S3 upload unavailable ({upload_status}); returning compressed {len(_fb_bytes)/1024:.1f}KB JPEG fallback to Trackly Core")
         except Exception as _fb_e:
             _log(f"[HF-FALLBACK-ERR] {type(_fb_e).__name__}: {_fb_e}")
+    is_blocked_abort = (not img_bytes) and (_is_waf_blocked_text(text, title) or http_status in (403, 429, 503))
+    include_text = bool(payload.get("include_text", True))
     out: Dict[str, Any] = {
-        "ok": True,
+        "ok": not is_blocked_abort,
+        "blocked": is_blocked_abort,
+        "block_reason": f"WAF/Challenge HTTP {http_status}" if is_blocked_abort else "",
         "worker": WORKER_NAME,
         "url": final_url,
         "title": title[:160],
@@ -2106,7 +2256,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
         "screenshot_url": screenshot_url,
         "preview_url": screenshot_url,
         "image_base64": fallback_b64,
-        "upload_status": upload_status,
+        "upload_status": "blocked_skipped" if is_blocked_abort else upload_status,
         "upload_error": upload_err,
         "shot_hash": shot_hash,
         "unchanged_shot": unchanged_shot,
@@ -2115,36 +2265,20 @@ async def capture(request: Request, payload: Dict[str, Any]):
         "captured_height_px": captured_h,
         "truncated": truncated,
         "image_bytes_size": len(img_bytes),
-        "text": (text or "")[:60000],
+        "text": (text or "")[:60000] if include_text else "",
         "latency_ms": dur_ms,
         "total_active_minutes": round(_STATS["total_active_ms"] / 60000.0, 2),
         "cookies_injected": len(pw_cookies),
         "cookies_expired_skipped": cookies_expired_skipped,
         "trace": trace,
     }
-    if return_base64 or not screenshot_url:
-        # Render Free-Tier Bandwidth Guard: if CDN upload failed, cap base64 fallback <= 280KB
-        fb_bytes = img_bytes
-        if len(fb_bytes) > 280_000:
-            def _downscale_sync(raw_b: bytes) -> bytes:
-                from PIL import Image as _PILImage
-                import io as _io
-                _im = _PILImage.open(_io.BytesIO(raw_b)).convert("RGB")
-                if _im.width > 480:
-                    _im.thumbnail((480, 12000))
-                _buf = _io.BytesIO()
-                _im.save(_buf, format="JPEG", quality=42, optimize=True)
-                return _buf.getvalue()
-            try:
-                fb_bytes = await asyncio.to_thread(_downscale_sync, fb_bytes)
-                _log(f"[BW-GUARD] Downscaled fallback base64 {len(img_bytes)/1024:.1f}KB -> {len(fb_bytes)/1024:.1f}KB to save Render egress")
-            except Exception:
-                pass
-        if len(fb_bytes) <= 320_000:
-            out["image_base64"] = base64.b64encode(fb_bytes).decode("ascii")
-        else:
-            out["upload_error"] = out["upload_error"] or "fallback_base64_oversized"
-            _log(f"[BW-GUARD] Skipped oversized {len(fb_bytes)/1024:.1f}KB base64 fallback to protect Render bandwidth")
+    if return_base64 and not out["image_base64"] and img_bytes:
+        try:
+            _fb_bytes = await asyncio.to_thread(_downscale_sync, img_bytes)
+            if _fb_bytes and len(_fb_bytes) <= 180_000:
+                out["image_base64"] = base64.b64encode(_fb_bytes).decode("ascii")
+        except Exception:
+            pass
     return out
 
 

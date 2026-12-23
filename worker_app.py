@@ -102,9 +102,9 @@ def _mask_worker_secrets(text: str) -> str:
     """Variable-Form Secret Redaction: masks secrets as ${ENV_VAR_NAME} so zero secrets leak while keeping bug root-cause clear."""
     out = str(text or "")
     named_vars = (
+        "CF_B2_API_TOKEN",
         "CDN_API_TOKEN",
         "MASTER_API_TOKEN",
-        "CF_B2_API_TOKEN",
         "WORKER_API_TOKEN",
         "RENDER_WORKER_API",
         "API_TOKEN",
@@ -137,8 +137,10 @@ def _emit_render_log(level: str, msg: str) -> str:
     global _LOG_SEQ
     lvl = str(level or "INFO").upper()
     line = f"[{ts}] [{lvl}] [{WORKER_NAME}] {safe_msg}"
-    _LOG_SEQ += 1
-    _LOG_RING.append((_LOG_SEQ, lvl, line))
+    # Keep routine [HEALTH] OK on stdout only so Hooklistener 50-request history stays reserved for captures & bugs
+    if not (lvl == "INFO" and safe_msg.startswith("[HEALTH] OK")):
+        _LOG_SEQ += 1
+        _LOG_RING.append((_LOG_SEQ, lvl, line))
     if lvl in ("ERROR", "CRITICAL") and "_DISCORD_WAKE_EVENT" in globals() and _DISCORD_WAKE_EVENT is not None:
         try:
             _DISCORD_WAKE_EVENT.set()
@@ -185,9 +187,9 @@ RENDER_WORKER_API = (
 DEFAULT_LOG_WEBHOOK_URL = "https://app.hooklistener.com/w/q5xcnhnsm3ez"
 CDN_MAX_FILE_BYTES = 52_428_800  # 50 MiB hard cap per CDN E2E API v3.0.0
 
-CF_B2_WORKER_URL = (os.getenv("CDN_API_URL") or os.getenv("CF_B2_WORKER_URL") or "").strip().rstrip("/")
-CF_B2_API_TOKEN = (os.getenv("CDN_API_TOKEN") or os.getenv("MASTER_API_TOKEN") or os.getenv("CF_B2_API_TOKEN") or "").strip()
-CF_B2_ACCOUNT = (os.getenv("CDN_BUCKET") or os.getenv("CF_B2_ACCOUNT") or "main").strip() or "main"
+CF_B2_WORKER_URL = (os.getenv("CF_B2_WORKER_URL") or os.getenv("CDN_API_URL") or "").strip().rstrip("/")
+CF_B2_API_TOKEN = (os.getenv("CF_B2_API_TOKEN") or os.getenv("CDN_API_TOKEN") or os.getenv("MASTER_API_TOKEN") or "").strip()
+CF_B2_ACCOUNT = (os.getenv("CF_B2_ACCOUNT") or os.getenv("CDN_BUCKET") or "main").strip() or "main"
 if CF_B2_ACCOUNT.lower() == "auto":
     CF_B2_ACCOUNT = "main"
 CDN_BACKEND = (os.getenv("CDN_BACKEND") or "dual").strip().lower()

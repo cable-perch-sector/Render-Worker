@@ -9,7 +9,11 @@ services:
         sync: false
       - key: RENDER_WORKER_API
         sync: false
-      - key: CF_B2_WORKER_URL
+      - key: HF_ENDPOINT
         sync: false
-      - key: CF_B2_API_TOKEN
+      - key: HF_KEY_ID
         sync: false
+      - key: HF_SECRET_KEY
+        sync: false
+      - key: HF_BUCKET
+        value: "trackly"

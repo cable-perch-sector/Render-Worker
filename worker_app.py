@@ -1806,6 +1806,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     is_mobile=mobile,
                     has_touch=(mobile or viewport_mode == "tablet"),
                     java_script_enabled=not disable_js,
+                    ignore_https_errors=True,
                     user_agent=ua,
                     extra_http_headers=ch_headers,
                     locale=loc_locale,
@@ -2114,6 +2115,28 @@ async def capture(request: Request, payload: Dict[str, Any]):
 
                 title = (await page.title()) or ""
                 text = await page.evaluate("() => { if (!document.body) return ''; const it = (document.body.innerText || '').trim(); if (it.length >= 40) return it; return (document.body.textContent || '').replace(/\s+/g, ' ').trim(); }")
+                rendered_links = []
+                try:
+                    rendered_links = await page.evaluate(
+                        """() => {
+                            const out = [];
+                            const seen = new Set();
+                            for (const a of document.querySelectorAll('a[href]')) {
+                                const href = (a.href || '').trim();
+                                const txt = (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim();
+                                if (!href || !href.startsWith('http') || txt.length < 3) continue;
+                                const k = href + '|' + txt.slice(0, 60);
+                                if (seen.has(k)) continue;
+                                seen.add(k);
+                                const isPdf = /\.pdf(\?|#|$)/i.test(href) || /circular|notice|press|release|order|notification|result|date/i.test(txt);
+                                out.push({ text: txt.slice(0, 140), href: href.slice(0, 320), pdf: isPdf });
+                                if (out.length >= 45) break;
+                            }
+                            return out;
+                        }"""
+                    ) or []
+                except Exception:
+                    rendered_links = []
                 http_status_pre = resp.status if resp else 200
                 # Short-circuit BEFORE screenshot/S3 upload if still WAF/challenge blocked (saves Render bandwidth & prevents corrupted baselines)
                 if (not monitor_error_page) and (_is_waf_blocked_text(text, title) or (http_status_pre in (403, 429, 503) and len((text or "").strip()) < 900)):
@@ -2122,7 +2145,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     await context.close()
                     context = None
                     gc.collect()
-                    return (b"", title, text, http_status_pre, final_url_blk, vh, vh, False, pw_cookies, cookies_expired_skipped, trace)
+                    return (b"", title, text, rendered_links, http_status_pre, final_url_blk, vh, vh, False, pw_cookies, cookies_expired_skipped, trace)
 
                 # Full-page capture up to Chromium's safe bitmap limit (30,000px) — no premature 4800px cut-off!
                 _default_cap = 26000 if viewport_mode == "desktop" else 24000
@@ -2228,10 +2251,10 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     _log(f"[RAM-GUARD] RAM {_get_container_ram_mb()}MB (doc_h={doc_h_raw}px) — recycling Chromium proactively to prevent 512MB OOM")
                     await _close_warm_browser()
                     gc.collect()
-                return (img_bytes, title, text, http_status, final_url, doc_h_raw, captured_h, truncated, pw_cookies, cookies_expired_skipped, trace)
+                return (img_bytes, title, text, rendered_links, http_status, final_url, doc_h_raw, captured_h, truncated, pw_cookies, cookies_expired_skipped, trace)
 
             try:
-                img_bytes, title, text, http_status, final_url, doc_h_raw, captured_h, truncated, pw_cookies, cookies_expired_skipped, trace = await asyncio.wait_for(
+                img_bytes, title, text, rendered_links, http_status, final_url, doc_h_raw, captured_h, truncated, pw_cookies, cookies_expired_skipped, trace = await asyncio.wait_for(
                     _execute_capture_inner(),
                     timeout=_CAPTURE_WATCHDOG_SEC,
                 )
@@ -2328,14 +2351,16 @@ async def capture(request: Request, payload: Dict[str, Any]):
         except Exception as _fb_e:
             _log(f"[HF-FALLBACK-ERR] {type(_fb_e).__name__}: {_fb_e}")
 
-    # Bandwidth-safe Gemini Vision thumbnail (~35-70KB) ONLY when shot actually changed (0KB when unchanged_shot=True!)
+    # Bandwidth-safe adaptive Gemini Vision thumbnail (~40-120KB) ONLY when shot actually changed (0KB when unchanged_shot=True!)
     vision_thumb_b64 = ""
     if bool(payload.get("include_vision_thumb", False)) and img_bytes and (not unchanged_shot):
         try:
-            _vt_bytes = await asyncio.to_thread(_downscale_sync, img_bytes, 768, 2400, 48)
-            if _vt_bytes and len(_vt_bytes) > 95_000:
-                _vt_bytes = await asyncio.to_thread(_downscale_sync, img_bytes, 680, 1800, 40)
-            if _vt_bytes and len(_vt_bytes) <= 105_000:
+            _vt_bytes = b""
+            for _tw, _th, _tq in ((768, 2400, 48), (680, 1800, 40), (560, 1400, 34), (480, 1100, 28)):
+                _vt_bytes = await asyncio.to_thread(_downscale_sync, img_bytes, _tw, _th, _tq)
+                if _vt_bytes and len(_vt_bytes) <= 135_000:
+                    break
+            if _vt_bytes and len(_vt_bytes) <= 148_000:
                 vision_thumb_b64 = base64.b64encode(_vt_bytes).decode("ascii")
                 _log(f"[VISION-THUMB] Compact Gemini Vision thumb={len(_vt_bytes)/1024:.1f}KB (saved full S3 re-download on core)")
         except Exception as _vt_e:
@@ -2364,6 +2389,8 @@ async def capture(request: Request, payload: Dict[str, Any]):
         "truncated": truncated,
         "image_bytes_size": len(img_bytes),
         "text": (text or "")[:60000] if include_text else "",
+        "rendered_text": (text or "")[:10000] if (bool(payload.get("include_vision_thumb", False)) and not unchanged_shot) else "",
+        "rendered_links": rendered_links[:40] if (bool(payload.get("include_vision_thumb", False)) and not unchanged_shot) else [],
         "latency_ms": dur_ms,
         "total_active_minutes": round(_STATS["total_active_ms"] / 60000.0, 2),
         "cookies_injected": len(pw_cookies),

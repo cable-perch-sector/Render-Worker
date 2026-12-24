@@ -2119,20 +2119,29 @@ async def capture(request: Request, payload: Dict[str, Any]):
                 try:
                     rendered_links = await page.evaluate(
                         """() => {
-                            const out = [];
+                            const pdfs = [];
+                            const normal = [];
                             const seen = new Set();
+                            const docRe = /\.(pdf|doc|docx|xls|xlsx|zip)(\?|#|$)/i;
+                            const noticeRe = /circular|notice|press\s+release|notification|date\s*sheet|admit\s*card|exam\s*result|gazette|odluka|re[sš]enje|избор|одлук|सर्कुलर|सूचना|परिणाम/i;
                             for (const a of document.querySelectorAll('a[href]')) {
                                 const href = (a.href || '').trim();
                                 const txt = (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim();
                                 if (!href || !href.startsWith('http') || txt.length < 3) continue;
+                                const isPdf = docRe.test(href) || noticeRe.test(txt);
+                                if (!isPdf && a.closest && a.closest('nav, footer')) continue;
                                 const k = href + '|' + txt.slice(0, 60);
                                 if (seen.has(k)) continue;
                                 seen.add(k);
-                                const isPdf = /\.pdf(\?|#|$)/i.test(href) || /circular|notice|press|release|order|notification|result|date/i.test(txt);
-                                out.push({ text: txt.slice(0, 140), href: href.slice(0, 320), pdf: isPdf });
-                                if (out.length >= 45) break;
+                                const item = { text: txt.slice(0, 140), href: href.slice(0, 320), pdf: isPdf };
+                                if (isPdf) {
+                                    if (pdfs.length < 30) pdfs.push(item);
+                                } else {
+                                    if (normal.length < 25) normal.push(item);
+                                }
+                                if (pdfs.length >= 30 && normal.length >= 25) break;
                             }
-                            return out;
+                            return pdfs.concat(normal).slice(0, 45);
                         }"""
                     ) or []
                 except Exception:

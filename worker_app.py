@@ -1688,6 +1688,24 @@ async def stats(request: Request):
     }
 
 
+def _resolve_location_profile(loc: str) -> tuple:
+    """Map Trackly check_from location label to (timezone_id, locale, accept_language)."""
+    raw = str(loc or "").strip().lower()
+    if any(k in raw for k in ("india", "mumbai", "delhi", "kolkata", "bangalore")) or raw == "in":
+        return ("Asia/Kolkata", "en-IN", "en-IN,en;q=0.9")
+    if any(k in raw for k in ("us east", "us west", "usa", "oregon", "ohio", "virginia", "america")) or raw == "us":
+        return ("America/New_York", "en-US", "en-US,en;q=0.9")
+    if any(k in raw for k in ("uk", "london", "britain", "united kingdom")):
+        return ("Europe/London", "en-GB", "en-GB,en;q=0.9")
+    if any(k in raw for k in ("europe", "frankfurt", "germany", "eu")):
+        return ("Europe/Berlin", "en-GB", "en-GB,en;q=0.9,de;q=0.8")
+    if any(k in raw for k in ("singapore", "sg")):
+        return ("Asia/Singapore", "en-SG", "en-SG,en;q=0.9")
+    if any(k in raw for k in ("japan", "tokyo", "jp")):
+        return ("Asia/Tokyo", "ja-JP", "ja-JP,ja;q=0.9,en;q=0.8")
+    return ("Asia/Kolkata", "en-US", "en-US,en;q=0.9")
+
+
 @app.post("/api/capture")
 async def capture(request: Request, payload: Dict[str, Any]):
     _verify_trackly_caller(request)
@@ -1710,6 +1728,9 @@ async def capture(request: Request, payload: Dict[str, Any]):
     full_page = bool(payload.get("full_page", True))
     disable_js = bool(payload.get("disable_js", False))
     block_ads = bool(payload.get("block_ads", True))
+    location_str = str(payload.get("location") or "Auto").strip()
+    loc_tz, loc_locale, loc_accept_lang = _resolve_location_profile(location_str)
+    monitor_error_page = bool(payload.get("monitor_error_page", False))
     quality = max(40, min(90, int(payload.get("quality") or 70)))
     return_base64 = bool(payload.get("return_base64", False))
     # Strictly use the worker's own HF credentials from ENV (never accept secret keys over the wire)
@@ -1726,9 +1747,16 @@ async def capture(request: Request, payload: Dict[str, Any]):
     )
     is_fast_ssr = ("news.ycombinator.com" in _low_u) or ("github.com/" in _low_u and "/releases" in _low_u)
     default_wait = 3800 if is_spa else (900 if is_fast_ssr else 1100)
-    wait_ms = max(300, min(12000, int(payload.get("wait_ms") or default_wait)))
-    if is_fast_ssr:
-        wait_ms = min(wait_ms, 1500)
+    _has_explicit_wait = ("wait_ms" in payload) and (payload.get("wait_ms") is not None) and (str(payload.get("wait_ms")).strip() != "")
+    if _has_explicit_wait:
+        try:
+            wait_ms = max(0, min(15000, int(payload.get("wait_ms"))))
+        except Exception:
+            wait_ms = default_wait
+    else:
+        wait_ms = default_wait
+        if is_fast_ssr:
+            wait_ms = min(wait_ms, 1500)
 
     global _PENDING_QUEUE
     if _PENDING_QUEUE >= _MAX_PENDING_QUEUE:
@@ -1769,8 +1797,9 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     "Sec-CH-UA": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
                     "Sec-CH-UA-Mobile": "?1" if mobile else "?0",
                     "Sec-CH-UA-Platform": '"Android"' if mobile else '"Windows"',
-                    "Accept-Language": "en-US,en;q=0.9",
+                    "Accept-Language": loc_accept_lang,
                 }
+                _log(f"[CAPTURE-CFG] loc={location_str} tz={loc_tz} locale={loc_locale} js={not disable_js} ads={block_ads} wait={wait_ms}ms err_pg={monitor_error_page}")
                 context = await browser.new_context(
                     viewport={"width": vw, "height": vh},
                     device_scale_factor=1.0,
@@ -1779,8 +1808,8 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     java_script_enabled=not disable_js,
                     user_agent=ua,
                     extra_http_headers=ch_headers,
-                    locale="en-US",
-                    timezone_id="Asia/Kolkata",
+                    locale=loc_locale,
+                    timezone_id=loc_tz,
                 )
                 await context.add_init_script(_build_stealth_init_js(mobile))
                 if "reddit.com" in url.lower():
@@ -1866,7 +1895,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     _plat_hdr = '"Android"' if viewport_mode == "mobile" else '"Windows"'
                     await page.set_extra_http_headers({
                         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-                        "Accept-Language": "en-US,en;q=0.9",
+                        "Accept-Language": loc_accept_lang,
                         "Sec-CH-UA": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
                         "Sec-CH-UA-Mobile": f"?{_is_mob_hdr}",
                         "Sec-CH-UA-Platform": _plat_hdr,
@@ -1891,7 +1920,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
                         _log(f"[WAF-DETECTED] status={_g_status} url={page.url} -> stealth retry")
                         await page.set_extra_http_headers({
                             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-                            "Accept-Language": "en-US,en;q=0.9",
+                            "Accept-Language": loc_accept_lang,
                             "Sec-CH-UA": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
                             "Sec-CH-UA-Mobile": "?1" if mobile else "?0",
                             "Sec-CH-UA-Platform": '"Android"' if mobile else '"Windows"',
@@ -1913,9 +1942,13 @@ async def capture(request: Request, payload: Dict[str, Any]):
 
                 elapsed_wait = 0
                 step_ms = 850
-                user_wait_ms = max(0, min(int(wait_ms or 0), 20000))
-                min_wait = max(2200 if is_spa else (400 if is_fast_ssr else 550), min(user_wait_ms, 15000))
-                max_wait = max(user_wait_ms, 12500) if is_spa else (min(max(user_wait_ms, 1200), 2200) if is_fast_ssr else max(user_wait_ms, 1200))
+                user_wait_ms = max(0, min(int(wait_ms or 0), 15000))
+                if _has_explicit_wait and user_wait_ms == 0:
+                    min_wait = 250
+                    max_wait = 450
+                else:
+                    min_wait = max(2200 if is_spa else (400 if is_fast_ssr else 550), user_wait_ms)
+                    max_wait = max(user_wait_ms, 12500) if is_spa else max(user_wait_ms + 400, 1200)
                 target_scroll_steps = 0 if is_fast_ssr else max(6, min(24, int(payload.get("scroll_pages") or (14 if is_spa else 8))))
                 spa_max_height = 24000
                 ready_len = 0
@@ -2083,7 +2116,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
                 text = await page.evaluate("() => { if (!document.body) return ''; const it = (document.body.innerText || '').trim(); if (it.length >= 40) return it; return (document.body.textContent || '').replace(/\s+/g, ' ').trim(); }")
                 http_status_pre = resp.status if resp else 200
                 # Short-circuit BEFORE screenshot/S3 upload if still WAF/challenge blocked (saves Render bandwidth & prevents corrupted baselines)
-                if _is_waf_blocked_text(text, title) or (http_status_pre in (403, 429, 503) and len((text or "").strip()) < 900):
+                if (not monitor_error_page) and (_is_waf_blocked_text(text, title) or (http_status_pre in (403, 429, 503) and len((text or "").strip()) < 900)):
                     final_url_blk = page.url
                     _log(f"[WAF-ABORT-SHOT] Skipping screenshot & S3 upload for blocked page status={http_status_pre} title={title[:50]!r}")
                     await context.close()
@@ -2265,26 +2298,48 @@ async def capture(request: Request, payload: Dict[str, Any]):
     _log(f"[UPLOAD] status={upload_status} hf_s3_url={screenshot_url or 'none'} unchanged={unchanged_shot} total_ms={dur_ms}")
     _STATS["captures_ok"] += 1
     _STATS["total_active_ms"] += dur_ms
-    def _downscale_sync(raw_b: bytes) -> bytes:
+    def _downscale_sync(raw_b: bytes, max_w: int = 720, max_h: int = 24000, q: int = 40) -> bytes:
         from PIL import Image as _PILImage
         import io as _io
         _im = _PILImage.open(_io.BytesIO(raw_b)).convert("RGB")
-        if _im.width > 720:
-            _im.thumbnail((720, 24000))
-        _buf = _io.BytesIO()
-        _im.save(_buf, format="JPEG", quality=40, optimize=True)
-        return _buf.getvalue()
+        try:
+            w, h = _im.size
+            if max_h < 24000 and h > max_h * 2:
+                _im = _im.crop((0, 0, w, max_h * 2))
+            if _im.width > max_w or _im.height > max_h:
+                _im.thumbnail((max_w, max_h))
+            _buf = _io.BytesIO()
+            _im.save(_buf, format="JPEG", quality=q, optimize=False)
+            return _buf.getvalue()
+        finally:
+            try:
+                _im.close()
+            except Exception:
+                pass
 
     _allow_b64_fb = str(os.getenv("ALLOW_B64_FALLBACK") or "true").strip().lower() in ("1", "true", "yes", "on")
     fallback_b64 = ""
     if (not screenshot_url) and img_bytes and (_allow_b64_fb or bool(payload.get("debug_b64"))):
         try:
-            _fb_bytes = await asyncio.to_thread(_downscale_sync, img_bytes)
+            _fb_bytes = await asyncio.to_thread(_downscale_sync, img_bytes, 720, 24000, 40)
             if _fb_bytes and len(_fb_bytes) <= 180_000:
                 fallback_b64 = base64.b64encode(_fb_bytes).decode("ascii")
                 _log(f"[HF-FALLBACK-B64] Direct HF S3 upload unavailable ({upload_status}); returning compressed {len(_fb_bytes)/1024:.1f}KB JPEG fallback to Trackly Core")
         except Exception as _fb_e:
             _log(f"[HF-FALLBACK-ERR] {type(_fb_e).__name__}: {_fb_e}")
+
+    # Bandwidth-safe Gemini Vision thumbnail (~35-70KB) ONLY when shot actually changed (0KB when unchanged_shot=True!)
+    vision_thumb_b64 = ""
+    if bool(payload.get("include_vision_thumb", False)) and img_bytes and (not unchanged_shot):
+        try:
+            _vt_bytes = await asyncio.to_thread(_downscale_sync, img_bytes, 768, 2400, 48)
+            if _vt_bytes and len(_vt_bytes) > 95_000:
+                _vt_bytes = await asyncio.to_thread(_downscale_sync, img_bytes, 680, 1800, 40)
+            if _vt_bytes and len(_vt_bytes) <= 105_000:
+                vision_thumb_b64 = base64.b64encode(_vt_bytes).decode("ascii")
+                _log(f"[VISION-THUMB] Compact Gemini Vision thumb={len(_vt_bytes)/1024:.1f}KB (saved full S3 re-download on core)")
+        except Exception as _vt_e:
+            _log(f"[VISION-THUMB-ERR] {type(_vt_e).__name__}: {_vt_e}")
     is_blocked_abort = (not img_bytes) and (_is_waf_blocked_text(text, title) or http_status in (403, 429, 503))
     include_text = bool(payload.get("include_text", True))
     out: Dict[str, Any] = {
@@ -2298,6 +2353,7 @@ async def capture(request: Request, payload: Dict[str, Any]):
         "screenshot_url": screenshot_url,
         "preview_url": screenshot_url,
         "image_base64": fallback_b64,
+        "vision_thumb_b64": vision_thumb_b64,
         "upload_status": "blocked_skipped" if is_blocked_abort else upload_status,
         "upload_error": upload_err,
         "shot_hash": shot_hash,

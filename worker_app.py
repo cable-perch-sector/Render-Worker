@@ -1916,8 +1916,8 @@ async def capture(request: Request, payload: Dict[str, Any]):
                 user_wait_ms = max(0, min(int(wait_ms or 0), 20000))
                 min_wait = max(2200 if is_spa else (400 if is_fast_ssr else 550), min(user_wait_ms, 15000))
                 max_wait = max(user_wait_ms, 12500) if is_spa else (min(max(user_wait_ms, 1200), 2200) if is_fast_ssr else max(user_wait_ms, 1200))
-                target_scroll_steps = 0 if is_fast_ssr else max(4, min(20, int(payload.get("scroll_pages") or (12 if is_spa else 4))))
-                spa_max_height = 14000
+                target_scroll_steps = 0 if is_fast_ssr else max(6, min(24, int(payload.get("scroll_pages") or (14 if is_spa else 8))))
+                spa_max_height = 24000
                 ready_len = 0
                 splash_visible = False
                 scroll_steps_done = 0
@@ -2070,14 +2070,17 @@ async def capture(request: Request, payload: Dict[str, Any]):
                                 pass
                         c1 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
                         _log(f"[CLEAN-1] clicked={c1.get('clicked', [])[:6]} hidden={c1.get('hidden', 0)} onetap={c1.get('onetap', False)}")
-                        await page.wait_for_timeout(220)
-                        await page.evaluate(EAGER_IMG_JS, 14000 if is_spa else 100000)
-                        c2 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
+                        await page.wait_for_timeout(150 if is_fast_ssr else 220)
+                        await page.evaluate(EAGER_IMG_JS, 14000 if is_spa else (26000 if is_fast_ssr else 60000))
+                        if not is_fast_ssr:
+                            c2 = await page.evaluate(CLEAN_OVERLAYS_AND_QR_JS)
+                        else:
+                            c2 = {"hidden": 0}
                         scroll_h = await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)")
                         _log(f"[SCROLL+CLEAN-2] scroll_height={scroll_h}px hidden={c2.get('hidden', 0)}")
 
                 title = (await page.title()) or ""
-                text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
+                text = await page.evaluate("() => { if (!document.body) return ''; const it = (document.body.innerText || '').trim(); if (it.length >= 40) return it; return (document.body.textContent || '').replace(/\s+/g, ' ').trim(); }")
                 http_status_pre = resp.status if resp else 200
                 # Short-circuit BEFORE screenshot/S3 upload if still WAF/challenge blocked (saves Render bandwidth & prevents corrupted baselines)
                 if _is_waf_blocked_text(text, title) or (http_status_pre in (403, 429, 503) and len((text or "").strip()) < 900):
@@ -2088,15 +2091,20 @@ async def capture(request: Request, payload: Dict[str, Any]):
                     gc.collect()
                     return (b"", title, text, http_status_pre, final_url_blk, vh, vh, False, pw_cookies, cookies_expired_skipped, trace)
 
-                # Dynamic full-length scroll ceiling (Chromium bitmap safe max = 32,000px)
-                _default_cap = 4800 if viewport_mode == "desktop" else 6000
-                max_allowed_h = max(2400, min(12000, int(payload.get("max_height") or _default_cap)))
+                # Full-page capture up to Chromium's safe bitmap limit (30,000px) — no premature 4800px cut-off!
+                _default_cap = 26000 if viewport_mode == "desktop" else 24000
+                max_allowed_h = max(4800, min(30000, int(payload.get("max_height") or _default_cap)))
                 doc_h_raw = int(await page.evaluate("() => Math.max(document.body ? document.body.scrollHeight : 900, document.documentElement ? document.documentElement.scrollHeight : 900)") or vh)
                 eff_quality = (
-                    min(quality, 46) if doc_h_raw > 4000
-                    else (min(quality, 56) if doc_h_raw > 2400 else min(quality, 62))
+                    min(quality, 54) if doc_h_raw > 10000
+                    else (min(quality, 62) if doc_h_raw > 4000 else min(quality, 70))
                 )
-                shot_kwargs: Dict[str, Any] = {"type": "jpeg", "quality": eff_quality}
+                shot_kwargs: Dict[str, Any] = {
+                    "type": "jpeg",
+                    "quality": eff_quality,
+                    "animations": "disabled",
+                    "timeout": 22000,
+                }
                 captured_h = doc_h_raw
                 truncated = False
                 if full_page:
@@ -2107,26 +2115,56 @@ async def capture(request: Request, payload: Dict[str, Any]):
                         truncated = True
                 else:
                     captured_h = vh
-                img_bytes = await page.screenshot(**shot_kwargs)
-                _target_bytes = 220_000 if viewport_mode == "desktop" else 180_000
+                try:
+                    img_bytes = await page.screenshot(**shot_kwargs)
+                except Exception as _shot_exc:
+                    _log(f"[SHOT-FALLBACK] Full-page screenshot slow/failed ({type(_shot_exc).__name__}) -> retrying capped capture")
+                    fb_h = min(doc_h_raw, 12000)
+                    try:
+                        img_bytes = await page.screenshot(
+                            type="jpeg",
+                            quality=min(eff_quality, 55),
+                            animations="disabled",
+                            timeout=12000,
+                            clip={"x": 0, "y": 0, "width": vw, "height": max(vh, fb_h)},
+                        )
+                        captured_h = max(vh, fb_h)
+                        truncated = doc_h_raw > captured_h
+                    except Exception:
+                        img_bytes = await page.screenshot(
+                            type="jpeg",
+                            quality=min(eff_quality, 55),
+                            animations="disabled",
+                            timeout=10000,
+                            full_page=False,
+                        )
+                        captured_h = vh
+                        truncated = doc_h_raw > vh
+                _target_bytes = 420_000 if viewport_mode == "desktop" else 320_000
                 if len(img_bytes) > _target_bytes:
                     # Fast in-memory Pillow re-encoding instead of up to 4 slow page.screenshot() calls on 0.1 CPU
                     def _reencode_jpeg_sync(raw_b: bytes, cur_q: int, target_b: int):
                         from PIL import Image as _PILImage
                         import io as _io
                         _im = _PILImage.open(_io.BytesIO(raw_b)).convert("RGB")
-                        best_b, best_q = raw_b, cur_q
-                        for _q_step in (42, 34, 26):
-                            if _q_step >= cur_q:
-                                continue
-                            _buf = _io.BytesIO()
-                            _im.save(_buf, format="JPEG", quality=_q_step, optimize=True)
-                            _cand = _buf.getvalue()
-                            if len(_cand) < len(best_b):
-                                best_b, best_q = _cand, _q_step
-                            if len(best_b) <= target_b:
-                                break
-                        return best_b, best_q
+                        try:
+                            best_b, best_q = raw_b, cur_q
+                            for _q_step in (42, 34, 26):
+                                if _q_step >= cur_q:
+                                    continue
+                                _buf = _io.BytesIO()
+                                _im.save(_buf, format="JPEG", quality=_q_step, optimize=False)
+                                _cand = _buf.getvalue()
+                                if len(_cand) < len(best_b):
+                                    best_b, best_q = _cand, _q_step
+                                if len(best_b) <= target_b:
+                                    break
+                            return best_b, best_q
+                        finally:
+                            try:
+                                _im.close()
+                            except Exception:
+                                pass
                     try:
                         img_bytes, eff_quality = await asyncio.to_thread(_reencode_jpeg_sync, img_bytes, eff_quality, _target_bytes)
                     except Exception:
@@ -2153,8 +2191,8 @@ async def capture(request: Request, payload: Dict[str, Any]):
                 await context.close()
                 context = None
                 gc.collect()
-                if doc_h_raw > 4000 or _get_container_ram_mb() >= _RAM_RECYCLE_MB:
-                    _log(f"[RAM-GUARD] RAM {_get_container_ram_mb()}MB >= {_RAM_RECYCLE_MB}MB — recycling Chromium proactively to prevent 512MB OOM")
+                if doc_h_raw > 18000 or _get_container_ram_mb() >= _RAM_RECYCLE_MB:
+                    _log(f"[RAM-GUARD] RAM {_get_container_ram_mb()}MB (doc_h={doc_h_raw}px) — recycling Chromium proactively to prevent 512MB OOM")
                     await _close_warm_browser()
                     gc.collect()
                 return (img_bytes, title, text, http_status, final_url, doc_h_raw, captured_h, truncated, pw_cookies, cookies_expired_skipped, trace)
@@ -2190,15 +2228,19 @@ async def capture(request: Request, payload: Dict[str, Any]):
         _PENDING_QUEUE = max(0, _PENDING_QUEUE - 1)
 
     # Upload outside _BROWSER_LOCK so next capture can start immediately!
-    shot_hash = hashlib.sha256(img_bytes).hexdigest()
+    shot_hash = hashlib.sha256(img_bytes).hexdigest() if img_bytes else ""
     prev_hash = str(payload.get("prev_hash") or "").strip().lower()
     prev_shot_url = str(payload.get("prev_screenshot_url") or "").strip()
     unchanged_shot = False
     upload_err = ""
     upload_status = "ok"
+    screenshot_url = ""
     presigned_put_url = str(payload.get("presigned_put_url") or "").strip()
     presigned_get_url = str(payload.get("presigned_get_url") or "").strip()
-    if prev_hash and prev_shot_url and prev_hash == shot_hash:
+    if not img_bytes:
+        upload_status = "blocked_skipped"
+        _log("[UPLOAD-SKIP] Empty screenshot bytes (blocked/aborted) — skipped HF S3 upload")
+    elif prev_hash and prev_shot_url and prev_hash == shot_hash:
         screenshot_url = prev_shot_url
         unchanged_shot = True
         upload_status = "dedup_reused"
@@ -2227,8 +2269,8 @@ async def capture(request: Request, payload: Dict[str, Any]):
         from PIL import Image as _PILImage
         import io as _io
         _im = _PILImage.open(_io.BytesIO(raw_b)).convert("RGB")
-        if _im.width > 480:
-            _im.thumbnail((480, 6000))
+        if _im.width > 720:
+            _im.thumbnail((720, 24000))
         _buf = _io.BytesIO()
         _im.save(_buf, format="JPEG", quality=40, optimize=True)
         return _buf.getvalue()
